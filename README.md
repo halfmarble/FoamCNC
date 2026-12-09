@@ -3,6 +3,13 @@
 A browser CAM planner, GRBL sender and 3D simulator for cutting pocketed foam sheets on a desktop CNC router, with a
 3D-printable clamping fixture that holds each sheet in the same place.
 
+**Try it in your browser: <https://halfmarble.github.io/FoamCNC/web/>** (the simulator; use Chrome or Edge). Press
+**4** to home and set the zero, **E** to plan sheet E, then **R** and answer the checklist with **Y**. At the default
+sim speed of 1x the cut takes minutes, as on a real machine; pick 20x or 50x in the sim speed list at the top right.
+Some sheets plan only with a longer bit stick-out, set under Settings; the page says which.
+
+![The 3D simulator cutting the seven pockets of a 6.35 mm foam sheet held in the printed fixture](docs/images/demo.gif)
+
 It reads a DXF of pockets, plans the cuts (passes, tabs, which clamps have to be swung aside), writes the G-code,
 and sends it to a GRBL 1.1 controller with a pre-run checklist, pause, feed override and abort. A 3D view shows the
 machine, the fixture, the toolpath and the foam being cut. No build step and no server code: static files, ES modules
