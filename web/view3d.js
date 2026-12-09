@@ -295,7 +295,6 @@ export class View3D {
     if (this.machine) {
       this.machine.root.position.set(-s.rigAt[0], -s.rigAt[1], 0);
       this.machine.setPose(s.tip);
-      this.machine.setGhost(s.confidence === 'unknown' || s.confidence === 'estimated');
     }
     const work = s.datum ? [s.datum[0] - s.rigAt[0], s.datum[1] - s.rigAt[1]] : [0, 0];
     for (const g of [this.path, this.stops, this.travel]) g.position.set(work[0], work[1], 0);

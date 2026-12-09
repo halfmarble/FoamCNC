@@ -12,7 +12,7 @@ import {Session, ZERO_LIFT} from '../session.js';
 import {Twin, homingPose} from '../twin.js';
 import {previewProgram} from '../heightmap.js';
 import {tickClock, Trace, connectMachine, onSerialData, holdPortLock, keyAction, wirePageEvents, wakeKeeper,
-  TwinFeed, rigStore, typingIn, sourceOf, noteAction, zeroTexts} from '../app.js';
+  TwinFeed, rigStore, typingIn, sourceOf, noteAction, zeroTexts, advanceSim, SIM_SLICE} from '../app.js';
 import {DXF_DIR} from './paths.helper.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -211,7 +211,7 @@ export default async function (t) {
     await g.command('G53 G0 X-380 Y-360 Z-1'); await g.waitState(x => x.startsWith('Idle'), 30);
     await g.command('G10 L20 P1 X0 Y0 Z40');
     for (let i = 0; i < 5; i++) await step();
-    return {se, g, twin, feed, events, step, act};
+    return {se, g, sim, twin, feed, events, step, act};
   };
   const start = async (l, letter) => {
     await l.act({type: 'sheet', letter});
@@ -313,5 +313,57 @@ export default async function (t) {
     const at = rate => { twin.rate = rate; return JSON.stringify(twin._homePredicted(3)); };
     const want = seconds => JSON.stringify(homingPose(from, seconds, g.settings).m);
     c('a sped-up simulator speeds the drawn homing', at(1) === want(3) && at(10) === want(30) && want(3) !== want(30), `${at(1)} ${at(10)}`);
+  }
+
+  // ---- the simulator at 50x: a tick's machine time in slices keeps the buffer fed ---------------------------------
+  {
+    let steps = 0;
+    advanceSim({advance: () => steps++}, NaN, () => {});
+    c('advanceSim given NaN seconds returns after one step', steps === 1, `${steps} steps`);
+    const slices = [];
+    advanceSim({advance: h => slices.push(h)}, 0.12, () => slices.push('between'), 0.05);
+    c('advanceSim gives 0.12 s as 0.05, 0.05, 0.02 with the sender served between them, not after the last',
+      JSON.stringify(slices.map(x => typeof x === 'number' ? +x.toFixed(6) : x)) === '[0.05,"between",0.05,"between",0.02]', JSON.stringify(slices));
+    // the page at 50x: 20 ms a tick, 1 s of machine time; 'dry' counts the looks at which the machine is Idle while the
+    // job is running with lines still to send
+    const fifty = async sliced => {
+      const l = await link({}), {se, sim} = l;
+      await start(l, 'E');
+      const job = se.job;
+      let dry = 0, ticks = 0;
+      const look = () => { if (job.state === 'running' && job.i < job.items.length && sim.state === 'Idle') dry++; };
+      for (; ticks < 5000 && se.mode === 'run'; ticks++) {
+        if (sliced) advanceSim(sim, 1.0, () => { look(); se.feed(); });
+        else sim.advance(1.0);
+        look();
+        await se.tick();
+      }
+      return {dry, ticks, state: job.state, sent: `${job.sent}/${job.items.length}`};
+    };
+    const before = await fifty(false), after = await fifty(true);
+    c(`E at 50x: one advance a tick runs the machine dry mid-run; slices of ${SIM_SLICE} s keep it running to the end`,
+      before.dry > 0 && after.dry === 0 && before.state === 'done' && after.state === 'done',
+      `one advance ${JSON.stringify(before)}; slices ${JSON.stringify(after)}`);
+  }
+  {
+    const l = await link({}), {se, sim, step} = l;
+    await start(l, 'E');
+    for (let i = 0; i < 5; i++) await step();
+    se.hidden();
+    const sent = se.job.sent;
+    advanceSim(sim, 1.0, () => se.feed());
+    c('a hidden page streams nothing between the slices', se.job.sent === sent, `${sent} -> ${se.job.sent}`);
+  }
+  {
+    const l = await link({}), {se, sim, g, step} = l;
+    await start(l, 'E');
+    for (let i = 0; i < 2000 && se.job.sent < 200; i++) await step();      // past the spindle's spin-up dwell
+    const ctl = se.job.sent;
+    advanceSim(sim, 1.0, () => se.feed());
+    const fed = se.job.sent - ctl, before = se.job.sent;
+    g.errors.push(['G1 X0', 20]);
+    advanceSim(sim, 1.0, () => se.feed());
+    c('running, the slices send lines; after a refused line they send none (pump handles it)', fed > 0 && se.job.sent === before,
+      `${fed} sent running; ${before} -> ${se.job.sent} after the error`);
   }
 }

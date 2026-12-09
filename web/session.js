@@ -140,6 +140,12 @@ export class Session {
     this._followJob();
   }
 
+  /** Between the simulator's slices of one tick: the job sends what the controller has room for. Never while the
+   *  page is hidden (tick holds the job then). */
+  feed() {
+    if (this.job && this.mode === 'run' && this.hiddenAt === null) this.job.feed(this.g);
+  }
+
   _followJob() {
     if (this.job?.state !== 'holding') this._clearHold();
     if (this.mode === 'run' && ENDED.includes(this.job.state)) {

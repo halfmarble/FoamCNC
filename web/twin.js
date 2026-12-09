@@ -272,6 +272,7 @@ export class Twin {
     }
     if (r.Ov !== undefined) this.acc = /[SC]/.test(r.A ?? '');
     const speed = parseFloat(String(r.FS ?? '').split(',')[1]);
+    const wasOn = this.spindleOn;
     if (Number.isFinite(speed)) { this.speed = speed; this.spindleOn = speed > 0 && this.acc !== false; }
     if (!s.mpos) return;
     const before = this.last;
@@ -293,7 +294,7 @@ export class Twin {
       w[2] -= this.job.dryRun;
       this.job.cursor.follow(w);
     } else if (before) this._offProgram(before.m, m);
-    this._check(before ? before.m : m, m);
+    this._check(before ? before.m : m, m, wasOn || this.spindleOn);
   }
 
   _reply(line, answered, t) {
@@ -481,8 +482,10 @@ export class Twin {
     return out;
   }
 
-  /** Collision and spindle-off tests along the segment a -> b (machine positions); sets this.hits. */
-  _check(a, b) {
+  /** Collision and spindle-off tests along the segment a -> b (machine positions); sets this.hits. `on`: the spindle
+   *  on at either report. A change between two reports happened somewhere along the segment, where the twin cannot
+   *  tell, so such a segment is not called spindle-off. */
+  _check(a, b, on = this.spindleOn) {
     /** @type {Map<string, any>} */
     const hits = new Map();
     if (this.zKnown && this.wco) {
@@ -490,7 +493,7 @@ export class Twin {
       const n = Math.max(1, Math.ceil(Math.hypot(B[0] - A[0], B[1] - A[1]) / PIECE));
       const parts = [['bit', 0, st.bit_d / 2], ['collet nut', st.stickout, st.nut_d / 2],
         ['spindle body', st.stickout + st.body_z, st.body_d / 2]];
-      const off = this.spindleOn ? '' : ' (spindle off)';
+      const off = on ? '' : ' (spindle off)';
       for (let k = 0; k < n; k++) {
         const p = lerp(A, B, k / n), q = lerp(A, B, (k + 1) / n);
         if (this._inSeat(p) && this._inSeat(q)) continue;
@@ -507,8 +510,9 @@ export class Twin {
             }
           }
         }
-        if (!this.spindleOn && this.map && !hits.has('stock')) {
+        if (this.map && !hits.has('stock')) {
           for (const c of [p, q]) {
+            if (c === q && k === n - 1 ? this.spindleOn : on) continue;   // b, the newer report's own point: its state
             const h = this.map.at(c[0], c[1]);
             if (h !== null && c[2] < h && !this._inSeat(c)) {
               hits.set('stock', {kind: 'spindleOff', part: 'stock', text: 'bit inside the stock with the spindle off'});

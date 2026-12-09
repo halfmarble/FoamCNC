@@ -276,7 +276,8 @@ export default async function (t) {
     const rigAt = m.f().rigAt;
     const ref = new HeightMap({T, sx: fx.BLANK_X, sy: fx.BLANK_Y});
     const rig = p => [p[0] - rigAt[0], p[1] - rigAt[1], p[2] - m.sim.wco[2]];
-    let edge = 0, recording = false, refSeq = 0, refLast = null, reports = 0, badReports = 0, worst = 0, firstBad = '';
+    const MPOS_ROUND = 0.0005 * Math.SQRT2;
+    let edge = 0, rounded = 0, recording = false, refSeq = 0, refLast = null, reports = 0, badReports = 0, worst = 0, firstBad = '';
     let queued = 0, queueChecks = 0, queueBad = 0, snap = null;
     const cuts = [];
     const stopsParked = [];
@@ -295,11 +296,17 @@ export default async function (t) {
       reports++;
       // follow() leaves up to ON_PATH (0.05 mm) of a move just begun uncut (viewmodel.js): a cell the reference has
       // cut and the twin not yet, lying within that much of the cutter's edge where the simulator has the tip, is
-      // counted apart, not as equal
+      // counted apart, not as equal. The twin reads MPos as reported, to 0.001 mm; a cell within that rounding of the
+      // cutter's edge (0.0005 mm on each axis) may be cut by one and not the other, either way: counted apart too
       const tip = rig(m.sim.mpos);
-      const {n, excused} = compare(st.stock, ref, union(st.stockDirty, ref.dirty), 0.05, (x, y, hTwin, hRef) =>
-        hTwin > hRef && Math.abs(Math.hypot(x - tip[0], y - tip[1]) - ref.r) <= ON_PATH);
-      edge += excused;
+      let r0 = 0;
+      const {n, excused} = compare(st.stock, ref, union(st.stockDirty, ref.dirty), 0.05, (x, y, hTwin, hRef) => {
+        const d = Math.abs(Math.hypot(x - tip[0], y - tip[1]) - ref.r);
+        if (hTwin > hRef && d <= ON_PATH) return true;
+        if (d <= MPOS_ROUND) { r0++; return true; }
+        return false;
+      });
+      edge += excused - r0; rounded += r0;
       ref.clearDirty();
       if (n) { badReports++; worst = Math.max(worst, n); if (!firstBad) firstBad = `report ${reports}: ${n} cells`; }
       if (reports % 400 === 0) cuts.push(st.stock.h.filter(v => v < Math.fround(T)).length);
@@ -324,9 +331,11 @@ export default async function (t) {
       job.state === 'done' && off === 0 && full.h.some(v => v < 0), `${job.state}: ${off} cells differ`);
     c('after each report of the run, the height map equals the program cut up to where the simulator says the machine is',
       reports > 1000 && badReports === 0,
-      `${reports} reports, ${badReports} differ (worst ${worst} cells; ${firstBad}); ${edge} cells within ON_PATH of the edge`);
+      `${reports} reports, ${badReports} differ (worst ${worst} cells; ${firstBad}); ${edge} cells within ON_PATH of the edge, ${rounded} within MPos rounding`);
     c('after each report, cells left uncut at the cutter\'s leading edge (follow\'s ON_PATH) are few: under 1 per 50 reports',
       edge < reports / 50, `${edge} cells over ${reports} reports`);
+    c('after each report, cells excused for MPos rounding at the cutter\'s edge are rare: under 1 per 500 reports',
+      rounded < reports / 500, `${rounded} cells over ${reports} reports`);
     c('row cutting: the stock is removed along the program as it runs (the cut grows between reports, short of the end)',
       cuts.length > 3 && cuts.every((v, k) => k === 0 || v >= cuts[k - 1]) && cuts[1] > cuts[0] &&
       cuts[0] < full.h.filter(v => v < Math.fround(T)).length, cuts.join(','));
@@ -505,6 +514,27 @@ export default async function (t) {
       s1.program.line >= steps[steps.length - 1].line && s1.staleSince === null && s2.staleSince === h.t - 2 &&
       s1.reason === '',
       `${s0.homing} ${s0.mpos} ${s0.reason} -> '${s1.reason}' line ${s1.program.line}/${steps[steps.length - 1].line} stale ${s1.staleSince} ${s2.staleSince}`);
+  }
+  {
+    // two reports that disagree on the spindle: it changed somewhere between them, so their segment through the
+    // stock is not called spindle-off; two reports that both have it off still are
+    const h = handLink(), z = new Twin({fx, store: memoryStore()}).attach(h);
+    z.frame(0);
+    h.o.sent('G10 L20 P1 X-25 Y-25 Z0'); h.o.reply('ok', 'G10 L20 P1 X-25 Y-25 Z0');
+    h.t += 1; h.report(h.mpos, {WCO: h.wco.join(',')}); z.frame(h.t);
+    z.event('sheet', {letter: 'I', T: 6.35});
+    const at = (x, y, zz) => [h.wco[0] + x, h.wco[1] + y, h.wco[2] + zz];
+    const offIn = () => z.frame(h.t).warnings.some(x => x.kind === 'spindleOff' && x.part === 'stock');
+    h.t += 0.2; h.report(at(100, 100, 30), {FS: '0,10000'}); const w0 = offIn();
+    h.t += 0.2; h.report(at(100, 100, 3), {FS: '1200,10000'}); const w1 = offIn();
+    h.t += 0.2; h.report(at(150, 150, 30), {FS: '0,0'}); const w2 = offIn();
+    h.t += 0.2; h.report(at(100, 100, 3), {FS: '0,0'}); const w3 = offIn();
+    h.t += 0.2; h.report(at(200, 200, 30), {FS: '0,10000'}); const w4 = offIn();
+    h.t += 0.2; h.report(at(200, 200, 3), {FS: '0,0'}); const w5 = offIn();
+    c('a segment from a report in the stock with the spindle on to one above it with the spindle off is not called ' +
+      'spindle-off; one ending in the stock with both reports off is', !w0 && !w1 && !w2 && w3, `${w0} ${w1} ${w2} ${w3}`);
+    c('a report in the stock with the spindle off is called spindle-off at once, after a report with it on',
+      !w4 && w5, `${w4} ${w5}`);
   }
   {
     // a re-zero less than 2 mm from rigAt still asks when it puts the real bore outside the twin's seat (radius

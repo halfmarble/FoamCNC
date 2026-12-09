@@ -60,27 +60,7 @@ export class Machine3D {
     for (const name of ['gantry', 'carriage', 'zslide']) this.groups[name].position.set(...at[name]);
   }
 
-  /** The moving parts see-through (the position is estimated or unknown) or solid. The base keeps its materials. */
-  setGhost(on) {
-    if (on === Boolean(this.ghost)) return;
-    this.ghost = on;
-    this.ghosts ??= new Map();
-    for (const name of ['gantry', 'carriage', 'zslide']) {
-      for (const m of this.groups[name].children) {
-        m.userData.solid ??= m.material;
-        if (on && !this.ghosts.has(m.userData.solid)) {
-          const g = m.userData.solid.clone();
-          Object.assign(g, {transparent: true, opacity: 0.28, depthWrite: false});
-          this.ghosts.set(m.userData.solid, g);
-        }
-        m.material = on ? this.ghosts.get(m.userData.solid) : m.userData.solid;
-      }
-    }
-  }
-
   dispose() {
-    this.setGhost(false);
-    for (const g of this.ghosts?.values() ?? []) g.dispose();
     this.root.removeFromParent();
     this.root.traverse(o => { o.geometry?.dispose(); o.material?.map?.dispose(); o.material?.dispose(); });
   }

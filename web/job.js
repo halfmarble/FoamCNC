@@ -107,10 +107,24 @@ export class Job {
       return;
     }
     if (this.state === 'at_stop' || this.state === 'holding') return;
+    if (this._send(g) && !g.pending.length && g.state.startsWith('Idle')) this.state = 'done';
+  }
+
+  /** Send what the controller has room for, between the simulator's slices of one page tick (app.js advanceSim).
+   *  Only while running with nothing for pump to handle: errors, alarms, a reset, a lost link and the end stay pump's. */
+  feed(g) {
+    if (this._abortP || this.state !== 'running' || g.lost || g.resetSeen > this.resetBase ||
+        g.errors.length > this.errBase || g.alarms > this.alarmBase) return;
+    while (this.labels.length && this.labels.length > g.pending.length) this.label = this.labels.shift();
+    this._send(g);
+  }
+
+  /** Stream lines while the buffer has room; at a stop, send its M0 and turn to 'stopping'. True once all are sent. */
+  _send(g) {
     while (this.i < this.items.length) {
       const it = this.items[this.i];
       if (it[0] === 'stop') {
-        if (g.pending.length) return;                   // let everything before it finish first
+        if (g.pending.length) return false;             // let everything before it finish first
         this.stopMsg = [it[1], it[2]];
         this.i++;
         if (this.i < this.items.length && this.items[this.i][0] === 'line' && this.items[this.i][1] === 'M0') {
@@ -119,13 +133,13 @@ export class Job {
           this.stopSeq = g.statusSeq;
         }
         this.state = 'stopping';
-        return;
+        return false;
       }
-      if (!g.canSend(it[1])) return;
+      if (!g.canSend(it[1])) return false;
       g.send(it[1], it[2]); this.labels.push(it[2]);
       this.i++; this.sent++;
     }
-    if (!g.pending.length && g.state.startsWith('Idle')) this.state = 'done';
+    return true;
   }
 
   async resumeStop(g) {

@@ -8,7 +8,7 @@ A browser CAM planner, GRBL sender and 3D simulator for cutting pocketed foam sh
 sim speed of 1x the cut takes minutes, as on a real machine; pick 20x or 50x in the sim speed list at the top right.
 Some sheets plan only with a longer bit stick-out, set under Settings; the page says which.
 
-![The 3D simulator cutting the seven pockets of a 6.35 mm foam sheet held in the printed fixture](docs/images/demo.gif)
+![A tour of the app in the simulator: the sheet list while it homes, the plan for sheet E, the pre-run checklist, then the 3D run of the sheet's seven pockets at 50x to the done message](docs/images/demo.gif)
 
 It reads a DXF of pockets, plans the cuts (passes, tabs, which clamps have to be swung aside), writes the G-code,
 and sends it to a GRBL 1.1 controller with a pre-run checklist, pause, feed override and abort. A 3D view shows the

@@ -10,7 +10,9 @@
 // room, status <State|MPos|Bf|FS|WCO|Ov>, ok / error:N / ALARM:N replies, banner on reset (ALARM:3 when the reset hit
 // motion), $H, $X, $J= and its cancel 0x85, G10 L20 P1, $#, $$, $I with [OPT:], $SLP, M0 (answered ok on cycle start),
 // ! and ~, 0x18, feed overrides 0x90/0x91/0x92, soft limits, G4 dwell, and `overflow` (set when a byte arrives with the
-// RX buffer full: the real board would drop it silently).
+// RX buffer full: the real board would drop it silently). An M3 or M5 that changes the spindle stays in the RX buffer,
+// no ok and no spindle change, until the motion before it has finished; its line's F and S are taken at once (GRBL
+// 1.1h spindle_sync, from the source, not measured on a controller).
 // Also: 0x9E in Hold (spindle stop override, restored by a second 0x9E or by cycle start); the Ov: block, with
 // the A:S accessory field after it, printed only on GRBL's schedule (first report after a change, then every 10 busy
 // / 20 busy reports), so a report may carry no Ov:; `injectBanner()` (a reset the app did not send); `hardLimit()`
@@ -316,8 +318,11 @@ export class SimGrbl {
     if ('S' in w) this.rpm = Math.trunc(parseFloat(w.S));
     for (const m of ms) {
       const mi = Math.trunc(parseFloat(m));
-      if (mi === 3) this.spindle = this.rpm;
-      else if (mi === 5) this.spindle = 0;
+      if (mi === 3 || mi === 5) {
+        const want = mi === 3 ? this.rpm : 0;
+        if (want !== this.spindle && this._busy()) return 'wait';   // GRBL changes the spindle once the planner is empty
+        this.spindle = want;
+      }
       else if (mi === 0) {
         if (this._busy()) return 'wait';
         this.m0 = true;

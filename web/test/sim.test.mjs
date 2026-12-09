@@ -447,4 +447,24 @@ export default async function (t) {
     c('without onData, output waits for readNowait()', /Grbl 1\.1h/.test(first) && /<Alarm/.test(first));
     c('write accepts a string, a Uint8Array and a number array', (() => { const z = new SimGrbl(); z.readNowait(); z.write('?'); z.write(Uint8Array.of(0x3F)); z.write([0x3F]); return (new TextDecoder().decode(z.readNowait()).match(/</g) || []).length === 3; })());
   }
+
+  // ---- M3 / M5 wait for the motion before them ----
+  {
+    const r = rig(); r.home();
+    r.send('G10L20P1X0Y0Z0'); r.send('M3S9000'); r.send('G1F600'); r.send('G1X100');   // 10 s of motion
+    const m5 = r.send('M5', 0.5), during = r.status();
+    c('M5 behind a move: no ok, spindle still on while it runs', !/ok/.test(m5) && r.sim.spindle === 9000 && num(during, 'FS') === '600,9000',
+      `${JSON.stringify(m5)} ${during}`);
+    r.sim.advance(11);
+    const after = r.take();
+    c('M5 behind a move: ok and spindle off once the move has finished', /ok/.test(after) && r.sim.spindle === 0 && r.sim.mpos[0] === -299,
+      `${JSON.stringify(after)} spindle=${r.sim.spindle} x=${r.sim.mpos[0]}`);
+    r.send('G1X0');
+    const m3 = r.send('M3S9000', 0.5);
+    c('M3 behind a move: spindle stays off until it has finished', !/ok/.test(m3) && r.sim.spindle === 0, JSON.stringify(m3));
+    r.sim.advance(11);
+    c('M3 behind a move: on once it has finished', /ok/.test(r.take()) && r.sim.spindle === 9000);
+    r.send('G1X50');
+    c('M3 with the spindle already on does not wait', /ok/.test(r.send('M3S9000', 0.05)) && r.sim.queue.length + (r.sim.cur ? 1 : 0) > 0);
+  }
 }

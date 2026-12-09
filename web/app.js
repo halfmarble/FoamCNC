@@ -27,6 +27,21 @@ import {statusLines, stopPoints, toolpath, travelBox} from './viewmodel.js';
 
 export const TICK_MS = 20;
 export const SPEEDS = [1, 5, 10, 20, 50];
+export const SIM_SLICE = 0.05;           // seconds of machine time the simulator runs before the sender refills it
+
+/** Advance the simulator by `seconds` in slices of at most `slice`, calling `between` after each but the last. In one
+ *  piece, a tick at a high sim speed (1 s of machine time at 50x, 0.4 s at 20x) runs the receive buffer and the planner
+ *  dry before the sender can refill them, and the machine stops and reports Idle in the middle of a run. */
+export function advanceSim(sim, seconds, between, slice = SIM_SLICE) {
+  let left = Math.max(0, seconds);
+  for (;;) {
+    const h = Math.min(left, slice);
+    left -= h;
+    sim.advance(h);
+    if (!(left > 1e-12)) return;              // NaN too: one step, as sim.advance alone
+    between();
+  }
+}
 
 // ---- the clock ------------------------------------------------------------------------------------------------
 /** The link's clock {now, sleep} in seconds; fire() (each metronome tick) wakes the sleeps that are due. */
@@ -350,7 +365,7 @@ async function boot() {
     const now = clock.now(), dt = now - last;
     last = now;
     trace.tick(now);
-    sim?.advance(Math.min(dt, 60) * speed);          // a stall is made up at once, up to 60 s of it
+    if (sim) advanceSim(sim, Math.min(dt, 60) * speed, () => session?.feed());   // a stall is made up at once, up to 60 s of it
     clock.fire();
     tick();
   });
