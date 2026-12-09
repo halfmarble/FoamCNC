@@ -1,0 +1,68 @@
+[
+ {
+  "file": "layer-1-A-12.70mm.dxf",
+  "layer": 1,
+  "letter": "A",
+  "thickness": 12.7
+ },
+ {
+  "file": "layer-2-B-12.70mm.dxf",
+  "layer": 2,
+  "letter": "B",
+  "thickness": 12.7
+ },
+ {
+  "file": "layer-3-C-12.70mm.dxf",
+  "layer": 3,
+  "letter": "C",
+  "thickness": 12.7
+ },
+ {
+  "file": "layer-4-D-12.70mm.dxf",
+  "layer": 4,
+  "letter": "D",
+  "thickness": 12.7
+ },
+ {
+  "file": "layer-5-E-6.35mm.dxf",
+  "layer": 5,
+  "letter": "E",
+  "thickness": 6.35
+ },
+ {
+  "file": "layer-6-F-12.70mm.dxf",
+  "layer": 6,
+  "letter": "F",
+  "thickness": 12.7
+ },
+ {
+  "file": "layer-7-G-6.35mm.dxf",
+  "layer": 7,
+  "letter": "G",
+  "thickness": 6.35
+ },
+ {
+  "file": "layer-8-H-12.70mm.dxf",
+  "layer": 8,
+  "letter": "H",
+  "thickness": 12.7
+ },
+ {
+  "file": "layer-9-I-6.35mm.dxf",
+  "layer": 9,
+  "letter": "I",
+  "thickness": 6.35
+ },
+ {
+  "file": "layer-10-J-6.35mm.dxf",
+  "layer": 10,
+  "letter": "J",
+  "thickness": 6.35
+ },
+ {
+  "file": "layer-11-K-6.35mm.dxf",
+  "layer": 11,
+  "letter": "K",
+  "thickness": 6.35
+ }
+]

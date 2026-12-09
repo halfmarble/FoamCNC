@@ -1,0 +1,114 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>foam CNC: machine model harness</title>
+<!-- Dev harness for machine.js and machine3d.js: the machine alone, posed by three sliders. No rig, no simulator, no
+     serial port. Serve with web/serve.sh, then open http://localhost:8765/web/dev/machine.html -->
+<style>
+  html, body { margin: 0; height: 100%; background: #1b1d21; color: #ddd; font: 13px system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  #bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 6px 10px; }
+  #view { flex: 1; min-height: 0; overflow: hidden; }
+  input[type=number] { width: 4.5em; }
+  output { font-family: ui-monospace, monospace; display: inline-block; min-width: 3.5em; }
+</style>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js",
+               "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+</head>
+<body>
+<div id="bar">
+  <label>X <input id="x" type="range" step="1"> <output id="xv"></output></label>
+  <label>Y <input id="y" type="range" step="1"> <output id="yv"></output></label>
+  <label>Z <input id="z" type="range" step="0.5"> <output id="zv"></output></label>
+  <label>stick-out <input id="stickout" type="number" step="0.5" min="1"></label>
+  <button id="photo">photo angle</button>
+  <button id="top">top</button>
+</div>
+<div id="view"></div>
+<script type="module">
+import * as THREE from 'three';
+import {OrbitControls} from 'three/addons/controls/OrbitControls.js';
+import {DEFAULTS} from '../cam.js';
+import {TRAVEL} from '../job.js';
+import {buildMachine, cameraViews} from '../machine.js';
+import {Machine3D} from '../machine3d.js';
+
+const $ = id => document.getElementById(id);
+const el = $('view');
+
+const renderer = new THREE.WebGLRenderer({antialias: true});
+renderer.setPixelRatio(Math.min(2, globalThis.devicePixelRatio || 1));
+el.appendChild(renderer.domElement);
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xc4c8cc);
+const camera = new THREE.PerspectiveCamera(30, 1, 10, 8000);
+camera.up.set(0, 0, 1);                                          // before OrbitControls: Z is up
+const controls = new OrbitControls(camera, renderer.domElement);
+scene.add(new THREE.AmbientLight(0xffffff, 1.6));
+for (const [x, y, z, power] of [[-300, -600, 700, 1.8], [700, -100, 400, 0.8]]) {
+  const sun = new THREE.DirectionalLight(0xffffff, power);
+  sun.position.set(x, y, z);
+  scene.add(sun);
+}
+const floor = new THREE.Mesh(new THREE.PlaneGeometry(2400, 2400), new THREE.MeshLambertMaterial({color: 0xd6d9dd}));
+floor.position.set(-TRAVEL[0] / 2, -TRAVEL[1] / 2, -62.5);      // just under the feet
+scene.add(floor);
+
+// the starting pose
+for (const [id, min, max, value] of [['x', -TRAVEL[0], 0, -228], ['y', -TRAVEL[1], 0, -232], ['z', 0, TRAVEL[2], 34]]) {
+  Object.assign($(id), {min, max, value});
+}
+$('stickout').value = DEFAULTS.stickout;
+
+let machine = null, view = 'photo';
+
+function pose() {
+  const tip = ['x', 'y', 'z'].map(id => Number($(id).value));
+  ['x', 'y', 'z'].forEach((id, k) => { $(`${id}v`).textContent = String(tip[k]); });
+  machine.setPose(tip);
+}
+
+function build() {
+  const stickout = Number($('stickout').value);
+  if (!(stickout > 0)) return;
+  machine?.dispose();
+  machine = new Machine3D(buildMachine({settings: {stickout}}));
+  scene.add(machine.root);
+  pose();
+}
+
+function resize() {
+  const w = el.clientWidth || 800, h = el.clientHeight || 600;
+  renderer.setSize(w, h);
+  camera.aspect = w / h;
+  const v = cameraViews()[view];
+  // a window narrower than the preset's shape widens the vertical angle, so the sides stay in
+  const half = Math.tan(v.fov * Math.PI / 360) * Math.max(1, v.aspect / camera.aspect);
+  camera.fov = 360 / Math.PI * Math.atan(half);
+  camera.updateProjectionMatrix();
+}
+
+function preset(name) {
+  view = name;
+  const v = cameraViews()[name];
+  camera.position.set(...v.position);
+  controls.target.set(...v.target);
+  controls.update();
+  resize();
+}
+
+for (const id of ['x', 'y', 'z']) $(id).oninput = pose;
+$('stickout').onchange = build;
+$('photo').onclick = () => preset('photo');
+$('top').onclick = () => preset('top');
+addEventListener('resize', resize);
+
+build();
+preset('photo');
+renderer.setAnimationLoop(() => renderer.render(scene, camera));
+</script>
+</body>
+</html>

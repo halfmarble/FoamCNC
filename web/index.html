@@ -1,0 +1,142 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>foam CNC</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="app.css">
+<!-- Serve with ./serve.sh (from the repo root, on 127.0.0.1) and open
+     http://localhost:8765/web/ . A file:// page cannot load the modules. -->
+<script type="importmap">
+{ "imports": { "three": "./vendor/three/build/three.module.js",
+               "three/addons/": "./vendor/three/examples/jsm/" } }
+</script>
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header>
+  <strong>FOAM CNC</strong>
+  <span id="machine">not connected</span>
+  <span id="state" data-kind="bad">?</span>
+  <span id="readout"></span>
+  <span class="grow"></span>
+  <label id="speedBox" hidden>sim speed <select id="speed"></select></label>
+  <span id="fps"></span>
+  <button id="stop" data-a="abort" title="feed hold, then reset. Not an e-stop.">STOP</button>
+</header>
+<div id="banner" role="alert" hidden></div>
+
+<div id="connectBox">
+  <p id="connectInfo">Loading... If this stays, a file did not load: serve with ./serve.sh and reload.</p>
+  <p>Close gSender/UGS first: only one program may hold the port.</p>
+  <button id="connect">Connect</button>
+</div>
+
+<main>
+  <aside id="app" hidden>
+    <section data-screen="menu" hidden>
+      <div class="row">
+        <button data-a="zero">1: set the zero</button>
+        <button data-a="home">2: home ($H)</button>
+        <button data-a="unlock">3: unlock ($X)</button>
+      </div>
+      <button id="simSetup" data-a="simSetup" class="primary" hidden>4: simulator: home and set the zero for me</button>
+      <p>Pick a sheet (C-K):</p>
+      <div id="sheets" class="list"></div>
+    </section>
+
+    <section data-screen="home" hidden>
+      <h2>Home the machine?</h2>
+      <p>The head moves as soon as you confirm. Check that nothing is in its way and that your hands are clear.</p>
+      <div class="row">
+        <button data-a="homeYes">Y: home now ($H)</button>
+        <button data-a="no">N: cancel</button>
+      </div>
+    </section>
+
+    <section data-screen="zero" hidden>
+      <h2 id="zeroTitle"></h2>
+      <div class="jog">
+        <button data-a="jog" data-axis="y" data-dir="1" style="grid-area: yp">Y+ (up)</button>
+        <button data-a="jog" data-axis="x" data-dir="-1" style="grid-area: xm">X- (left)</button>
+        <button data-a="jog" data-axis="x" data-dir="1" style="grid-area: xp">X+ (right)</button>
+        <button data-a="jog" data-axis="y" data-dir="-1" style="grid-area: ym">Y- (down)</button>
+        <button data-a="jog" data-axis="z" data-dir="1" style="grid-area: zp">Z+ (PgUp, ])</button>
+        <button data-a="jog" data-axis="z" data-dir="-1" style="grid-area: zm">Z- (PgDn, [)</button>
+      </div>
+      <div class="row">step
+        <button data-a="step" data-value="0.1">1: 0.1</button>
+        <button data-a="step" data-value="1">2: 1</button>
+        <button data-a="step" data-value="10">3: 10 mm</button>
+      </div>
+      <button id="confirm" data-a="confirm" class="primary"></button>
+      <button id="zOnly" data-a="zOnly">Z: X/Y already set, set Z0 only</button>
+      <button data-a="back">Esc: back</button>
+    </section>
+
+    <section data-screen="plan" hidden>
+      <pre id="planText"></pre>
+      <div class="row">
+        <button data-a="run" class="primary">R: checks and run</button>
+        <button data-a="back">Esc: back</button>
+      </div>
+    </section>
+
+    <section data-screen="check" hidden>
+      <h2 id="checkTitle"></h2>
+      <pre id="checkText"></pre>
+      <div class="row">
+        <button data-a="yes" class="primary">Y: yes</button>
+        <button data-a="no">N: stop</button>
+        <button id="spindleTest" data-a="spindleTest">P: spindle test</button>
+      </div>
+    </section>
+
+    <section data-screen="run" hidden>
+      <progress id="progress" max="1" value="0"></progress>
+      <p class="warn">Closing or reloading this tab during a run may leave the spindle on: use the e-stop.</p>
+      <pre id="runText"></pre>
+      <div class="row">
+        <button data-a="pause">Space: pause / resume</button>
+        <button data-a="continue" class="primary">C: continue</button>
+        <button data-a="abort">A: abort</button>
+      </div>
+      <div class="row">feed
+        <button data-a="feedMinus">- 10%</button>
+        <button data-a="feed100">0: 100%</button>
+        <button data-a="feedPlus">+ 10%</button>
+      </div>
+      <div class="row">
+        <button data-a="lift">L: lift Z</button>
+        <button data-a="back">Esc: back</button>
+      </div>
+    </section>
+
+    <pre id="messages"></pre>
+  </aside>
+
+  <div id="stage">
+    <div id="view"></div>
+    <div id="overlay">
+      <pre id="twinInfo"></pre>
+      <button id="rigMoved" hidden>the rig moved: use this zero</button>
+    </div>
+    <div id="views">view <button data-view="photo">photo</button> <button data-view="top">top</button> <button data-view="follow">follow the bit</button></div>
+  </div>
+
+  <details id="panel">
+    <summary>Settings</summary>
+    <label><span>show the machine</span><input id="show3d" type="checkbox" checked></label>
+    <label><span>show the toolpath</span><input id="path" type="checkbox" checked></label>
+    <label><span>show what will be cut</span><input id="ghost" type="checkbox" checked></label>
+    <label><span>show the clearance volumes</span><input id="clearance" type="checkbox"></label>
+    <label><span>show the machine's travel</span><input id="travel" type="checkbox"></label>
+    <button id="newBlank">new blank (clear the cuts)</button>
+    <h3>Plan</h3>
+    <div id="settings"></div>
+    <h3>Clamps NOT fitted</h3>
+    <div id="clamps"></div>
+  </details>
+</main>
+</body>
+</html>

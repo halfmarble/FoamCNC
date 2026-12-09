@@ -1,0 +1,611 @@
+// The page: buttons and keys become session.js actions, the 3D view draws twin.js's picture of the machine
+// (TwinFeed tells it what the session did), and the
+// browser part (metronome, wake lock, hidden tab, freeze/pagehide/beforeunload, one tab holds the connection).
+//
+// Everything above boot() runs in node too (test/app.test.mjs): it is given its document, window and navigator.
+// view3d.js (three.js) is loaded by boot() only. With config.js PARK set the machine is always the simulator:
+// webserial.js's makeTransport is the one place that decides, and this file reads nothing of the browser's serial.
+//
+// The link's clock is NOT the simulator's own (whose sleep() runs the machine at once): it is a wall clock whose
+// sleeps are woken by a dedicated Worker's ticks, and the simulator is advanced from the same ticks by wall time x
+// speed, so waits, the 30 s hidden-spindle delay and the 3 s stale watchdog take real time.
+// A hidden tab's ticks DO stall (Chrome: gaps up to 26 s between the page's ticks and
+// 35.8 s in a probe Worker's own timer, none in the first 38 s hidden). The feed hold on hiding does not wait for a tick (it is sent from the visibility event) and the spindle
+// stop went out at 30.0-30.2 s in three runs, but a stall that covered the 30 s mark would delay it by its length.
+import {PARK} from './config.js';
+import {makeTransport} from './webserial.js';
+import {connect, RT_STATUS} from './grbl.js';
+import {Session, STEPS, ZERO_LIFT} from './session.js';
+import {Twin} from './twin.js';
+import {SPINDLE_ITEM, TRAVEL} from './job.js';
+import {DEFAULTS, passDepths} from './cam.js';
+import {describe} from './walk.js';
+import {setFixture, clampName} from './fixture.js';
+import {sheetsFromNames, readPolys} from './dxf.js';
+import {previewProgram} from './heightmap.js';
+import {statusLines, stopPoints, toolpath, travelBox} from './viewmodel.js';
+
+export const TICK_MS = 20;
+export const SPEEDS = [1, 5, 10, 20, 50];
+
+// ---- the clock ------------------------------------------------------------------------------------------------
+/** The link's clock {now, sleep} in seconds; fire() (each metronome tick) wakes the sleeps that are due. */
+export function tickClock(now = () => performance.now() / 1000) {
+  let waiting = [];
+  return {
+    now,
+    sleep: s => new Promise(wake => waiting.push({at: now() + s, wake})),
+    fire() {
+      const t = now(), due = waiting.filter(w => w.at <= t);
+      waiting = waiting.filter(w => w.at > t);
+      for (const w of due) w.wake();
+    },
+  };
+}
+
+// ---- what was sent and when (the hidden-tab run is measured from this) -------------------------
+export class Trace {
+  constructor() { this.reset(); }
+
+  reset() {
+    this.polls = 0; this.pollGap = 0; this.lastPoll = null;
+    this.pollTimes = [];                 // the last 4000: over 13 minutes at 5 a second
+    this.tickGap = 0; this.lastTick = null;
+    this.events = [];                    // [seconds, what], the last 500
+  }
+
+  note(t, what) { this.events.push([t, what]); if (this.events.length > 500) this.events.shift(); }
+
+  write(data, t) {
+    for (const b of data) {
+      if (b === RT_STATUS) {
+        if (this.lastPoll !== null) this.pollGap = Math.max(this.pollGap, t - this.lastPoll);
+        this.lastPoll = t; this.polls++;
+        this.pollTimes.push(t); if (this.pollTimes.length > 4000) this.pollTimes.shift();
+      } else if (b === 0x21 || b === 0x7E || b === 0x18 || b === 0x85 || b >= 0x90) this.note(t, `0x${b.toString(16).toUpperCase()}`);
+    }
+  }
+
+  tick(t) {
+    if (this.lastTick !== null) this.tickGap = Math.max(this.tickGap, t - this.lastTick);
+    this.lastTick = t;
+  }
+}
+
+// ---- the machine ----------------------------------------------------------------------------------------------
+/** The app's connect path. `onTransport` is called before connect(): the simulator has to be ticking by then. */
+export async function connectMachine({clock, trace, log, onTransport = () => {}, sim}) {
+  const {kind, transport, parked} = await makeTransport('serial', {sim});  // PARK set: the simulator, whatever is asked
+  if (trace) {
+    const write = transport.write.bind(transport);
+    transport.write = data => { trace.write(data, clock.now()); return write(data); };
+  }
+  onTransport(kind, transport);
+  const g = await connect(transport, clock, log);
+  return {kind, transport, parked, g};
+}
+
+/** Calls `then` soon after each chunk of serial data. Deferred: the simulator answers `?` inside write(), and a tick
+ *  run from there would re-enter the pump. */
+export function onSerialData(transport, then) {
+  const feed = transport.onData;
+  let queued = false;
+  transport.onData = data => {
+    feed(data);
+    if (queued) return;
+    queued = true;
+    queueMicrotask(() => { queued = false; then(); });
+  };
+}
+
+/** Takes the one-tab connection lock and keeps it while the page lives. Resolves false if another tab holds it. */
+export function holdPortLock(locks) {
+  if (!locks?.request) return Promise.resolve(false);
+  return new Promise((resolve, reject) => {
+    locks.request('foamcnc-port', {ifAvailable: true}, lock => {
+      resolve(lock !== null);
+      return lock === null ? undefined : new Promise(() => {});
+    }).catch(reject);
+  });
+}
+
+// ---- keys -----------------------------------------------------------------------------------------------------
+const jog = (axis, dir) => ({type: 'jog', axis, dir});
+const ZERO_KEYS = {
+  ArrowLeft: jog('x', -1), ArrowRight: jog('x', 1), ArrowUp: jog('y', 1), ArrowDown: jog('y', -1),
+  PageUp: jog('z', 1), ']': jog('z', 1), PageDown: jog('z', -1), '[': jog('z', -1),
+  1: {type: 'step', value: STEPS[0]}, 2: {type: 'step', value: STEPS[1]}, 3: {type: 'step', value: STEPS[2]},
+  Enter: {type: 'confirm'}, z: {type: 'zOnly'}, Escape: {type: 'back'}, a: {type: 'abort'},
+};
+const RUN_KEYS = {
+  ' ': {type: 'pause'}, c: {type: 'continue'}, '+': {type: 'feedPlus'}, '=': {type: 'feedPlus'}, '-': {type: 'feedMinus'},
+  0: {type: 'feed100'}, a: {type: 'abort'}, l: {type: 'lift'}, Escape: {type: 'back'},
+};
+const KEYS = {
+  menu: {1: {type: 'zero'}, 2: {type: 'home'}, 3: {type: 'unlock'}, 4: {type: 'simSetup'}, a: {type: 'abort'}, Escape: {type: 'abort'}},
+  home: {y: {type: 'homeYes'}, n: {type: 'no'}, Escape: {type: 'back'}, a: {type: 'abort'}},
+  zero1: ZERO_KEYS, zero2: ZERO_KEYS,
+  plan: {r: {type: 'run'}, a: {type: 'abort'}, Escape: {type: 'back'}},
+  check: {y: {type: 'yes'}, n: {type: 'no'}, p: {type: 'spindleTest'}, Escape: {type: 'no'}, a: {type: 'abort'}},
+  run: RUN_KEYS, end: RUN_KEYS,
+};
+
+/** The action a keydown means on this screen, or null. A held key repeats only for jogging. */
+export function keyAction(mode, e) {
+  if (e.ctrlKey || e.metaKey || e.altKey) return null;
+  const key = e.key.length === 1 ? e.key.toLowerCase() : e.key;
+  const map = KEYS[mode];
+  if (!map) return null;
+  let action = Object.hasOwn(map, key) ? map[key] : null;
+  if (!action && mode === 'menu' && /^[b-k]$/.test(key)) action = {type: 'sheet', letter: key.toUpperCase()};
+  if (!action || (e.repeat && action.type !== 'jog')) return null;
+  return action;
+}
+
+/** Whether a keydown on `target` is typing into a field. Only an enabled number or text field is: a checkbox or the
+ *  speed list must not swallow Space, A or Esc. */
+export function typingIn(target) {
+  return Boolean(target?.matches?.('input[type=number], input[type=text], textarea') && !target.disabled);
+}
+
+/** What started an action, for the record: the key pressed or the button clicked. */
+export function sourceOf(e) {
+  if (e.type === 'keydown') return `key ${e.key === ' ' ? 'Space' : e.key}`;
+  const b = e.target.closest('button');
+  return `button ${b.dataset.letter ?? b.dataset.a}`;
+}
+
+/** Records every action with its source in the trace. Home and its confirmation, zero and unlock are also said on the
+ *  page, so an unexpected move names the key or button that asked for it. */
+export function noteAction(trace, t, action, source, say) {
+  trace.note(t, `act ${action.type} <- ${source}`);
+  if (['home', 'homeYes', 'zero', 'unlock', 'simSetup'].includes(action.type)) say(`${action.type}: asked by ${source}`);
+}
+
+// ---- page events ----------------------------------------------------------------------------------------------
+/** Hidden/visible, freeze and pagehide, beforeunload. `get()` is the session, or null. */
+export function wirePageEvents(doc, win, get, note = () => {}) {
+  doc.addEventListener('visibilitychange', () => {
+    note(doc.visibilityState);
+    const s = get();
+    if (!s) return;
+    if (doc.visibilityState === 'hidden') s.hidden(); else s.visible();
+  });
+  const stop = name => () => { note(name); get()?.freeze(); };
+  doc.addEventListener('freeze', stop('freeze'));
+  win.addEventListener('pagehide', stop('pagehide'));
+  win.addEventListener('beforeunload', e => {
+    const s = get();
+    if (!s || s.canLeave().ok) return;
+    e.preventDefault();
+    e.returnValue = '';
+  });
+}
+
+/** keep(want): holds a screen wake lock while `want`. The browser drops it when the page is hidden; the next call with
+ *  the page visible takes it again. A refusal is said once and asked again only after the page was hidden or the job
+ *  was over. */
+export function wakeKeeper(nav, doc, say = () => {}) {
+  let lock = null, asking = false, refused = false;
+  return async function keep(want) {
+    if (!want) {
+      refused = false;
+      const held = lock;
+      lock = null;
+      await held?.release();
+      return;
+    }
+    if (doc.visibilityState !== 'visible') { refused = false; return; }
+    if (lock || asking || refused) return;
+    asking = true;
+    try {
+      const l = await nav.wakeLock.request('screen');
+      lock = l;
+      l.addEventListener('release', () => { if (lock === l) lock = null; });
+    } catch (e) {
+      refused = true;
+      say(`No screen wake lock (${e.message}): keep the display awake by hand (caffeinate -d).`);
+    } finally {
+      asking = false;
+    }
+  };
+}
+
+// ---- what the view is told -------------------------------------------------------------------------------------
+const ENDED = ['done', 'error', 'aborted'];
+
+/** Tells the twin (twin.js) what the session did, by comparing the session with what it last saw: the machine itself
+ *  the twin hears from the link. Call update() after every session tick. */
+export class TwinFeed {
+  constructor(twin) {
+    this.twin = twin;
+    this.planned = null;
+    this.bitD = null;
+    this.zero = 0;
+    this.job = null;
+    this.spent = false;                  // the blank was cut by a whole program: the next job gets a fresh one
+  }
+
+  update(session) {
+    const t = this.twin, planned = session.planned, job = session.job;
+    const step = session.mode === 'zero1' ? 1 : session.mode === 'zero2' ? 2 : 0;
+    if (step !== this.zero) { this.zero = step; t.event('zeroStep', {step}); }
+    if (planned && planned !== this.planned) {
+      const {plan} = planned, was = this.planned?.plan, bitD = this.bitD;
+      this.planned = planned; this.bitD = plan.st.bit_d;
+      if (!was || was.letter !== plan.letter || was.T !== plan.T) this.spent = false;
+      t.event('sheet', {letter: plan.letter, T: plan.T, absent: plan.absent, st: plan.st});
+      if (bitD !== null && bitD !== plan.st.bit_d) this.newBlank();
+    }
+    if (!job) return;
+    if (job !== this.job) {
+      if (this.spent) this.newBlank();
+      this.job = job; this.stop = -1; this.confirmed = 0; this.ended = false;
+      this.dryRun = session.jobDryRun;
+      t.event('jobStart', {lines: this.planned.lines, dryRun: this.dryRun, plan: this.planned.plan});
+    }
+    while (this.confirmed < job.stopsDone) t.event('clampConfirmed', {i: this.confirmed++});
+    if (job.state === 'at_stop' && this.stop !== job.stopsDone) {
+      this.stop = job.stopsDone;
+      t.event('jobStop', {i: this.stop});
+    }
+    if (!this.ended && ENDED.includes(job.state)) {
+      this.ended = true;
+      const completed = job.state === 'done';
+      if (completed && !this.dryRun) this.spent = true;
+      t.event('jobEnd', {completed, message: job.message});
+    }
+  }
+
+  newBlank() { this.spent = false; this.twin.event('newBlank'); }
+}
+
+/** Where the twin keeps the rig's place between visits, over a Storage (localStorage). */
+export function rigStore(storage) {
+  return {
+    get(key) {
+      try {
+        const v = JSON.parse(storage.getItem(key));
+        return Array.isArray(v?.at) && v.at.length === 2 && v.at.every(Number.isFinite) ? v : null;
+      } catch (e) { console.warn(`the rig's place was not read: ${e.message}`); return null; }
+    },
+    set(key, value) {
+      try { storage.setItem(key, JSON.stringify(value)); } catch (e) { console.warn(`the rig's place was not kept: ${e.message}`); }
+    },
+  };
+}
+
+/** The zero screen's title and its Enter line for mode zero1 or zero2, the numbers from the fixture. */
+export function zeroTexts(mode, fx) {
+  const one = mode === 'zero1';
+  return {
+    title: one ? 'SET THE ZERO, step 1 of 2: lower the bit (spindle off) slowly into the cone on the front-left corner, '
+      + 'until it slides into the bore (the four grooves point at it)'
+      : 'SET THE ZERO, step 2 of 2: with the bit in the bore, lower it until it touches the spoilboard (by feel or sound: '
+      + 'the tip cannot be seen)',
+    confirm: one ? `Enter: the bit is in the bore, set X${fx.ZF_AT} Y${fx.ZF_AT} here`
+      : `Enter: the bit touches the spoilboard, set Z0 here, then lift to Z${ZERO_LIFT}`,
+  };
+}
+
+// ---- the page -------------------------------------------------------------------------------------------------
+const SETTING_NOTE = {
+  bit_d: 'bit diameter, mm', feed: 'feed, mm/min', plunge: 'plunge, mm/min', stepdown: 'mm per pass', rpm: 'spindle rpm',
+  overcut: 'below Z0, mm', safe_z: 'safe height, mm', tab_w: 'tab length, mm', tab_h: 'tab height, mm',
+  tab_every: 'one tab per, mm', stickout: 'bit stick-out, mm', nut_d: 'collet nut, mm', body_d: 'spindle body, mm',
+  body_z: 'body above nut, mm', clear: 'gap, plan view, mm', clear_z: 'gap, height, mm', climb: 'climb cut',
+  spinup: 'spin-up dwell, s',
+};
+const DXF_DIR = '../sheets/';
+const BUILDER = '../fixture/build_cnc_foam_fixture.py';
+
+async function get(url, as = 'text') {
+  const r = await fetch(url, {cache: 'no-store'});
+  if (!r.ok) throw new Error(`${url}: ${r.status}`);
+  return r[as]();
+}
+
+/** The staleness guard, then the sheets and their DXFs. */
+async function loadData() {
+  const fx = setFixture(await get('fixture.json', 'json'));
+  const bytes = await get(BUILDER, 'arrayBuffer');
+  const sha = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map(b => b.toString(16).padStart(2, '0')).join('');
+  if (sha !== fx.builder_sha256) throw new Error('the fixture changed: regenerate fixture.json');
+  const sheets = sheetsFromNames((await get('sheets.json', 'json')).map(s => s.file));
+  const dxf = {};
+  await Promise.all(Object.values(sheets).map(async s => { dxf[s.name] = await get(DXF_DIR + s.name); }));
+  return {fx, src: {sheets, dxf, dir: DXF_DIR}};
+}
+
+function metronome(onTick) {
+  const url = URL.createObjectURL(new Blob([`setInterval(() => postMessage(0), ${TICK_MS});`], {type: 'text/javascript'}));
+  const w = new Worker(url);
+  w.onmessage = onTick;
+  return w;
+}
+
+async function boot() {
+  const $ = id => document.getElementById(id);
+  const text = (id, s) => { const el = $(id); if (el.textContent !== s) el.textContent = s; };
+  const clock = tickClock(), trace = new Trace(), messages = [];
+  let session = null, sim = null, port = null, twin = null, feed = null, view = null, speed = 1, last = clock.now();
+  let shown = {};                        // what the view was last given
+  const say = m => { if (session) session.say(m); else messages.push(m); };
+  const wake = wakeKeeper(navigator, document, say);
+  const fail = e => { say(`Error: ${e?.message ?? e}`); console.error(e); };
+
+  const tick = async () => {
+    if (!session) return;
+    try {
+      await session.tick();
+      feed.update(session);
+      // no animation frames then: the twin's queue is still emptied (it grows without bound otherwise)
+      if (!view || document.visibilityState === 'hidden') {
+        try { drawTwin(false); } catch (e) { console.error(e); }     // the picture never stops what follows
+      }
+      await wake(session.jobActive);
+    } catch (e) { fail(e); }
+  };
+  metronome(() => {
+    const now = clock.now(), dt = now - last;
+    last = now;
+    trace.tick(now);
+    sim?.advance(Math.min(dt, 60) * speed);          // a stall is made up at once, up to 60 s of it
+    clock.fire();
+    tick();
+  });
+
+  let data;
+  try { data = await loadData(); } catch (e) {
+    text('connectInfo', `The page cannot plan: ${e.message}`);
+    throw e;
+  }
+  const {fx, src} = data;
+
+  try {
+    const {View3D} = await import('./view3d.js');
+    view = new View3D($('view'));
+  } catch (e) { fail(new Error(`no 3D view: ${e.message}`)); }
+
+  wirePageEvents(document, window, () => session, what => trace.note(clock.now(), what));
+
+  // ---- connect ------------------------------------------------------------------------------------------------
+  let locked = false, connecting = false;
+  async function connectNow() {
+    if (connecting) return;
+    connecting = true;
+    $('connect').disabled = true;
+    text('connectInfo', 'Connecting...');
+    try {
+      locked = locked || await holdPortLock(navigator.locks);
+      if (!locked) throw new Error('another tab of this app holds the connection: close it first');
+      const settings = session?.settings;
+      session = null; sim = null;
+      await port?.close?.();             // a link lost to an error can leave the port open ("port busy")
+      port = null;
+      const m = await connectMachine({clock, trace, sim: {realistic: true},
+        onTransport: (kind, t) => { sim = kind === 'sim' ? t : null; }});
+      port = m.transport;
+      // read inside rigStore's try: a browser that blocks storage throws on the name itself
+      const storage = {getItem: k => localStorage.getItem(k), setItem: (k, v) => localStorage.setItem(k, v)};
+      twin = new Twin({fx, machine: m.kind, store: rigStore(storage)}).attach(m.g);
+      feed = new TwinFeed(twin);
+      shown = {};
+      view?.setGhost(null);
+      const t = twin;
+      const simRig = m.kind === 'sim' ? () => { t.event('rigCentred'); return t.centred; } : null;
+      session = new Session({g: m.g, fx, src, settings, simRig});
+      for (const s of messages.splice(0)) session.say(s);
+      onSerialData(m.transport, tick);
+      if (document.visibilityState === 'hidden') session.hidden();
+      text('machine', m.kind === 'sim' ? (PARK ? 'SIMULATOR (the CNC is parked)' : 'SIMULATOR') : 'CNC');
+      $('speedBox').hidden = m.kind !== 'sim';
+      syncSettings();
+      text('connectInfo', '');
+    } catch (e) {
+      text('connectInfo', `Not connected: ${e.message}`);
+    } finally {
+      connecting = false;
+      $('connect').disabled = false;
+    }
+  }
+
+  // ---- actions ------------------------------------------------------------------------------------------------
+  async function act(action, source) {
+    if (!session || (action.type === 'simSetup' && !session.simRig)) return;
+    noteAction(trace, clock.now(), action, source, say);
+    try { await session.dispatch(action); await tick(); } catch (e) { fail(e); }
+  }
+
+  for (const [letter, s] of Object.entries(src.sheets).sort((a, b) => a[1].layer - b[1].layer)) {
+    const b = document.createElement('button');
+    const n = readPolys(src.dxf[s.name]).length - 1;
+    b.textContent = `${letter}  layer ${s.layer}  ${s.thickness.toFixed(2)} mm  ${n ? `${n} pockets` : 'no CNC'}`;
+    b.dataset.a = 'sheet'; b.dataset.letter = letter;
+    $('sheets').append(b);
+  }
+  // keys stay the page's: a button never takes the focus, pressing one leaves a field, and a changed control lets go
+  document.addEventListener('mousedown', e => {
+    if (!e.target.closest('button')) return;
+    e.preventDefault();
+    document.activeElement?.blur?.();
+  });
+  document.addEventListener('change', e => e.target.blur?.());
+  document.addEventListener('click', e => {
+    const b = e.target.closest('button[data-a]');
+    if (!b) return;
+    b.blur();
+    const {a, letter, axis, dir, value} = b.dataset;
+    act({type: a, letter, axis, dir: dir && Number(dir), value: value && Number(value)}, sourceOf(e));
+  });
+  document.addEventListener('keydown', e => {
+    if (!session || typingIn(e.target)) return;
+    const action = keyAction(session.mode, e);
+    if (action || (e.key === 'Enter' || e.key === ' ')) e.preventDefault();      // never also work a focused control
+    if (action) act(action, sourceOf(e));
+  });
+  $('connect').addEventListener('click', connectNow);
+  for (const v of SPEEDS) $('speed').add(new Option(`${v}x`, v));
+  $('speed').addEventListener('change', () => { speed = Number($('speed').value); });
+  for (const b of document.querySelectorAll('button[data-view]')) b.addEventListener('click', () => view?.setCamera(b.dataset.view));
+  $('show3d').addEventListener('change', () => view?.showMachine($('show3d').checked));
+  $('clearance').addEventListener('change', () => view?.showClearance($('clearance').checked));
+  $('ghost').addEventListener('change', () => view?.setGhost($('ghost').checked ? shown.ghost ?? null : null));
+  $('newBlank').addEventListener('click', () => {
+    if (session?.jobActive) say('A job is running: the blank stays.');
+    else if (session) feed.newBlank();
+  });
+  $('rigMoved').addEventListener('click', () => twin?.event('rigMoved'));
+
+  // ---- settings: every DEFAULTS key, the dry-run lift, the absent clamps  -------------------
+  const field = (label, input) => {
+    const l = document.createElement('label');
+    l.append(Object.assign(document.createElement('span'), {textContent: label}), input);
+    return l;
+  };
+  const inputs = {};
+  const change = patch => { if (session) { session.setSettings(patch); syncSettings(); } };
+  for (const [k, v] of Object.entries(DEFAULTS)) {
+    const i = Object.assign(document.createElement('input'), {type: typeof v === 'boolean' ? 'checkbox' : 'number', step: 'any'});
+    i.addEventListener('change', () => change({st: {[k]: typeof v === 'boolean' ? i.checked : (i.value === '' ? NaN : Number(i.value))}}));
+    inputs[k] = i;
+    $('settings').append(field(`${SETTING_NOTE[k] ?? k} (${k})`, i));
+  }
+  const dry = Object.assign(document.createElement('input'), {type: 'number', step: 'any'});
+  dry.addEventListener('change', () => change({dryRun: dry.value === '' ? NaN : Number(dry.value)}));
+  $('settings').append(field('dry run: lift all Z by, mm', dry));
+  const clamps = fx.CLAMPS.map(([r, s]) => {
+    const name = clampName(r, s);
+    const i = Object.assign(document.createElement('input'), {type: 'checkbox', value: name});
+    i.addEventListener('change', () => change({absent: clamps.filter(c => c.checked).map(c => c.value)}));
+    $('clamps').append(field(name, i));
+    return i;
+  });
+  function syncSettings() {
+    const s = session?.settings;
+    if (!s) return;
+    for (const [k, i] of Object.entries(inputs)) if (i.type === 'checkbox') i.checked = s.st[k]; else i.value = s.st[k];
+    dry.value = s.dryRun;
+    for (const c of clamps) c.checked = s.absent.includes(c.value);
+  }
+
+  // ---- drawing ------------------------------------------------------------------------------------------------
+  let described = null, frames = 0, since = performance.now(), fps = 0, minFps = null, logged = -1;
+  const show = (id, on) => { $(id).hidden = !on; };
+
+  function drawPanel() {
+    const s = session;
+    show('connectBox', !s || Boolean(s.g.lost && !s.jobActive));
+    show('app', Boolean(s));
+    if (!s) return;
+    show('simSetup', Boolean(s.simRig));
+    const g = s.g, j = s.job, mode = s.mode;
+    const stale = g.stale();
+    const w = g.wpos(), fs = (g.status.FS ?? '0,0').split(',');
+    const homing = s.busy === 'homing';  // GRBL answers no status query while it homes
+    text('state', g.lost ? 'LINK LOST' : homing && stale >= 1 ? `HOMING ${stale.toFixed(0)} s` : stale < 2 ? g.state : `NO STATUS ${stale.toFixed(0)} s`);
+    $('state').dataset.kind = homing && !g.lost ? 'wait' : /^(Idle|Run|Jog)/.test(g.state) ? 'ok' : /^(Hold|Home)/.test(g.state) ? 'wait' : 'bad';
+    text('readout', `work ${w ? `X ${w[0].toFixed(2)} Y ${w[1].toFixed(2)} Z ${w[2].toFixed(2)}` : '?'}   ` +
+      `feed ${fs[0]} mm/min   spindle ${fs[1] ?? 0} rpm   override ${(g.status.Ov ?? '100').split(',')[0]}%`);
+    const warn = [g.lost ? `${g.lost}: press the e-stop if the machine still runs.` : '', s.dryRunBanner].filter(Boolean).join('  ');
+    text('banner', warn);
+    show('banner', Boolean(warn));
+
+    const screen = mode === 'zero1' || mode === 'zero2' ? 'zero' : mode === 'end' ? 'run' : mode;
+    for (const el of document.querySelectorAll('[data-screen]')) el.hidden = el.dataset.screen !== screen;
+    const busy = s.busy !== null || s.aborting > 0;
+    for (const b of document.querySelectorAll('[data-screen] button[data-a]')) b.disabled = busy;
+    const enable = (a, on) => { for (const b of document.querySelectorAll(`[data-screen] button[data-a="${a}"]`)) b.disabled = busy || !on; };
+
+    if (screen === 'zero') {
+      const one = mode === 'zero1';
+      const z = zeroTexts(mode, fx);
+      text('zeroTitle', z.title);
+      text('confirm', z.confirm);
+      show('zOnly', one && s.xySet);
+      for (const b of document.querySelectorAll('button[data-a="step"]')) b.classList.toggle('on', Number(b.dataset.value) === s.step);
+    } else if (screen === 'plan' && s.planned) {
+      if (described !== s.planned) {
+        described = s.planned;
+        $('planText').textContent = describe(s.planned.plan, s.planned.lines, {passDepths, clamps: fx.CLAMPS}).join('\n');
+      }
+    } else if (screen === 'check') {
+      text('checkTitle', `Before cutting sheet ${s.sheet}: confirm each (${s.checkI + 1} of ${s.items.length})`);
+      text('checkText', s.items.map((it, i) => `${i < s.checkI ? '[x]' : i === s.checkI ? '[?]' : '[ ]'} ${it}`).join('\n'));
+      enable('spindleTest', s.items[s.checkI] === SPINDLE_ITEM);
+      text('spindleTest', s.spin ? 'P: spindle off' : 'P: spindle test');
+    } else if (screen === 'run' && j) {
+      text('runText', s.runText().join('\n'));
+      $('progress').value = j.nLines ? j.doneLines(g) / j.nLines : 0;
+      enable('pause', j.state === 'running' || j.state === 'holding');
+      enable('continue', j.state === 'at_stop');
+      for (const a of ['feedPlus', 'feedMinus', 'feed100']) enable(a, s.jobActive);
+      enable('lift', j.state === 'error' || j.state === 'aborted');
+      enable('back', !s.jobActive);
+    }
+    for (const el of document.querySelectorAll('#settings input, #clamps input')) el.disabled = s.locked;
+    if (logged !== s.messages.length) {
+      logged = s.messages.length;
+      $('messages').textContent = s.messages.slice(-12).reverse().join('\n');
+    }
+  }
+
+  /** The twin's state goes to the view; render false keeps both current without drawing. */
+  function drawTwin(render) {
+    if (!session) return;
+    const s = session, planned = s.planned;
+    twin.rate = sim ? speed : 1;
+    const state = twin.frame(clock.now());
+    if (!view) return;
+    const st = planned?.plan.st ?? s.settings.st;
+    const spindleKey = [st.bit_d, st.stickout, st.nut_d, st.body_d, st.body_z].join();
+    if (shown.spindleKey !== spindleKey) {
+      shown.spindleKey = spindleKey;
+      view.setSpindle(st);
+      view.setMachine({travel: twin.travel, settings: st});
+      view.showMachine($('show3d').checked);
+    }
+    view.apply(state, fx);
+    if (!shown.camera) { shown.camera = true; view.setCamera('photo'); }
+    if (planned && shown.planned !== planned) {
+      const {plan, lines} = planned;
+      shown.planned = planned;
+      shown.ghost = previewProgram(lines, {T: plan.T, sx: fx.BLANK_X, sy: fx.BLANK_Y, bitD: plan.st.bit_d}).h;
+      view.setPlan(toolpath(lines, passDepths(plan.T, plan.st)), stopPoints(lines));
+      view.setGhost($('ghost').checked ? shown.ghost : null);
+    }
+    const g = s.g;
+    const travel = $('travel').checked && g.wco ? TRAVEL.map((t, k) => g.settings[130 + k] ?? t) : null;
+    const travelKey = travel ? JSON.stringify([travel, g.wco]) : '';
+    if (shown.travelKey !== travelKey) { shown.travelKey = travelKey; view.setTravel(travel ? travelBox(travel, g.wco) : null); }
+    view.showPath(Boolean(shown.planned) && $('path').checked);
+    text('twinInfo', statusLines(state).join('\n'));
+    show('rigMoved', Boolean(state.zeroOff) && !s.jobActive);
+    if (render) view.render();
+  }
+
+  function frame(now) {
+    frames++;
+    if (now - since >= 1000) {
+      fps = frames * 1000 / (now - since);
+      frames = 0; since = now;
+      if (session?.job?.state === 'running') minFps = minFps === null ? fps : Math.min(minFps, fps);
+      text('fps', `${fps.toFixed(0)} fps`);
+    }
+    try { drawPanel(); } catch (e) { console.error(e); }
+    if (view) { try { drawTwin(true); } catch (e) { console.error(e); } }
+    requestAnimationFrame(frame);
+  }
+  if (view) new ResizeObserver(() => view.resize()).observe($('view'));   // the panels beside it change its size
+  requestAnimationFrame(frame);
+
+  // for checks from the console
+  globalThis.foamcnc = {
+    get session() { return session; }, get twin() { return twin; }, get view() { return view; }, get sim() { return sim; },
+    get fps() { return {now: fps, minWhileRunning: minFps}; }, trace, clock,
+    resetStats() { trace.reset(); minFps = null; },
+  };
+  await connectNow();
+}
+
+if (typeof document !== 'undefined') boot().catch(e => console.error(e));

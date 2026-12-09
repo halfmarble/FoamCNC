@@ -1,0 +1,147 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>foam CNC: 3D view harness</title>
+<!-- Dev harness for view3d.js : plans a sheet with cam.js and plays its program. No simulator, no job,
+     no serial port. Serve with web/serve.sh, then open http://localhost:8765/web/dev/view.html -->
+<style>
+  html, body { margin: 0; height: 100%; background: #1b1d21; color: #ddd; font: 13px system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  #bar { display: flex; flex-wrap: wrap; gap: 10px; align-items: center; padding: 6px 10px; }
+  #info { padding: 0 10px 6px; font-family: ui-monospace, monospace; white-space: pre-wrap; }
+  #view { flex: 1; min-height: 0; overflow: hidden; }
+  input[type=number] { width: 4.5em; }
+</style>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js",
+               "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+</head>
+<body>
+<div id="bar">
+  <label>sheet <select id="sheet"></select></label>
+  <label>stick-out <input id="stickout" type="number" value="20" step="0.5"></label>
+  <button id="play">play</button>
+  <button id="restart">restart</button>
+  <button id="finish">cut to end</button>
+  <label>speed <select id="speed"><option>1</option><option>5</option><option selected>20</option><option>50</option><option>200</option></select>x</label>
+  <label><input id="pause" type="checkbox"> pause at stops</label>
+  <label><input id="ghost" type="checkbox" checked> ghost</label>
+  <label><input id="path" type="checkbox" checked> toolpath</label>
+  <label><input id="travel" type="checkbox"> travel box (work zero assumed at machine -378, -292, -40)</label>
+</div>
+<div id="info">loading</div>
+<div id="view"></div>
+<script type="module">
+import {setFixture} from '../fixture.js';
+import {planSheet, passDepths} from '../cam.js';
+import {gcode} from '../gcode.js';
+import {sheetsFromNames} from '../dxf.js';
+import {HeightMap, previewProgram} from '../heightmap.js';
+import {ProgramCursor, parkedAt, stopPoints, toolpath, travelBox} from '../viewmodel.js';
+import {View3D} from '../view3d.js';
+import {TRAVEL} from '../job.js';
+
+const $ = id => document.getElementById(id);
+const DXF_DIR = '../../sheets/';
+const get = async (url, as = 'text') => {
+  const r = await fetch(url, {cache: 'no-store'});
+  if (!r.ok) throw new Error(`${url}: ${r.status}`);
+  return r[as]();
+};
+
+const refuse = e => {
+  $('info').textContent = `the page cannot plan: ${e.message}`;
+  throw e;
+};
+const F = setFixture(await get('../fixture.json', 'json').catch(refuse));
+const builder = await get('../../fixture/build_cnc_foam_fixture.py', 'arrayBuffer').catch(refuse);
+const sha = [...new Uint8Array(await crypto.subtle.digest('SHA-256', builder))].map(b => b.toString(16).padStart(2, '0')).join('');
+if (sha !== F.builder_sha256) {
+  $('info').textContent = 'the fixture changed: regenerate fixture.json';
+  throw new Error('stale fixture.json');
+}
+const sheets = sheetsFromNames((await get('../sheets.json', 'json')).map(s => s.file));
+for (const k of Object.keys(sheets).sort()) $('sheet').add(new Option(k, k));
+$('sheet').value = 'C';
+
+const view = new View3D($('view'));
+let job = null, playing = false, message = '', last = 0, parkedKey = '', cost = 0, loads = 0;
+
+async function load() {
+  const mine = ++loads;
+  const letter = $('sheet').value;
+  playing = false;
+  $('play').textContent = 'play';
+  try {
+    const dxf = await get(DXF_DIR + sheets[letter].name);
+    if (mine !== loads) return;                                   // a later choice is loading
+    const plan = planSheet(letter, {stickout: Number($('stickout').value)}, [], {sheets, dxf: () => dxf});
+    const lines = gcode(plan);
+    const planned = previewProgram(lines, {T: plan.T, sx: F.BLANK_X, sy: F.BLANK_Y, bitD: plan.st.bit_d}).h;
+    const stops = stopPoints(lines);
+    job = {plan, lines, planned, stops};
+    view.setSpindle(plan.st);
+    view.setPlan(toolpath(lines, passDepths(plan.T, plan.st)), stops);
+    restart();
+  } catch (e) {
+    job = null;
+    for (const g of [view.stock, view.fixture, view.path, view.stops, view.spindle]) g.visible = false;
+    $('info').textContent = e.message;
+  }
+}
+
+function restart() {
+  if (!job) return;
+  const {plan, lines} = job;
+  job.map = new HeightMap({T: plan.T, sx: F.BLANK_X, sy: F.BLANK_Y, bitD: plan.st.bit_d});
+  job.cursor = new ProgramCursor(lines, job.map);
+  for (const g of [view.stock, view.fixture, view.spindle]) g.visible = true;
+  view.setStock(job.map, $('ghost').checked ? job.planned : null);
+  view.showPath($('path').checked);
+  parkedKey = null;
+  message = '';
+}
+
+function frame(now) {
+  const dt = Math.min(0.1, (now - last) / 1000 || 0);
+  last = now;
+  if (job) {
+    const c = job.cursor;
+    const t0 = performance.now();
+    if (playing) {
+      const stop = c.advance(dt * Number($('speed').value), {pauseAtStops: $('pause').checked});
+      if (stop) { playing = false; $('play').textContent = 'play'; message = `STOP ${stop.kind}: ${stop.msg}`; }
+    }
+    const parked = parkedAt(job.plan, job.stops, c.stopsReached);
+    const key = JSON.stringify(parked);
+    if (key !== parkedKey) { parkedKey = key; view.setFixture(F, job.plan.T, job.plan.absent, parked); }
+    view.setPosition(c.position);
+    view.updateStock();
+    if (playing) cost = 0.9 * cost + 0.1 * (performance.now() - t0);
+    const [x, y, z] = c.position;
+    $('info').textContent = `sheet ${job.plan.letter}: ${job.plan.pockets.length} pockets, ${job.stops.length} stops | ` +
+      `line ${c.line} of ${job.lines.length} | ${(c.elapsed / 60).toFixed(1)} of ${(c.seconds / 60).toFixed(1)} min | ` +
+      `X ${x.toFixed(2)} Y ${y.toFixed(2)} Z ${z.toFixed(2)} | cut and fill ${cost.toFixed(2)} ms/frame\n` +
+      (Object.keys(parked).length ? `parked: ${Object.keys(parked).join(', ')}  ` : '') + message;
+  }
+  view.render();
+  requestAnimationFrame(frame);
+}
+
+$('sheet').onchange = load;
+$('stickout').onchange = load;
+$('restart').onclick = restart;
+$('finish').onclick = () => { if (job) { message = ''; job.cursor.advance(job.cursor.seconds + 1); } };
+$('play').onclick = () => { playing = !playing; message = ''; $('play').textContent = playing ? 'pause' : 'play'; };
+$('ghost').onchange = () => { if (job) view.setStock(job.map, $('ghost').checked ? job.planned : null); };
+$('path').onchange = () => view.showPath($('path').checked);
+$('travel').onchange = () => view.setTravel($('travel').checked ? travelBox(TRAVEL, [-378, -292, -40]) : null);
+addEventListener('resize', () => view.resize());
+
+await load();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

@@ -1,0 +1,286 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<title>foam CNC: simulation harness</title>
+<link rel="icon" href="data:,">
+<!-- Dev harness for the 3D simulation SimGrbl (realistic) driven by
+     buttons, followed by twin.js, drawn by view3d.js. SIMULATOR ONLY: no serial port is used. Two things here are not
+     the app: the speed list runs the simulator's clock faster, and the two "go" buttons move the head where an operator
+     would jog it by eye. Serve with web/serve.sh, then open http://localhost:8765/web/dev/twin.html -->
+<style>
+  html, body { margin: 0; height: 100%; background: #1b1d21; color: #ddd; font: 13px system-ui, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  .bar { display: flex; flex-wrap: wrap; gap: 6px 8px; align-items: center; padding: 4px 10px; }
+  #info { padding: 2px 10px 4px; font: 12px ui-monospace, monospace; white-space: pre-wrap; height: 64px; overflow: hidden; }
+  #view { flex: 1; min-height: 0; overflow: hidden; }
+  input[type=number] { width: 4em; }
+</style>
+<script type="importmap">
+{ "imports": { "three": "../vendor/three/build/three.module.js",
+               "three/addons/": "../vendor/three/examples/jsm/" } }
+</script>
+</head>
+<body>
+<div class="bar">
+  <label>sheet <select id="sheet"></select></label>
+  <label>stick-out <input id="stickout" type="number" value="23" step="0.5"></label>
+  <button id="plan">choose</button>
+  <button id="blank">new blank</button>
+  |
+  <button id="home">home</button>
+  <button id="unlock">unlock</button>
+  <label>jog <select id="step"><option>0.1</option><option>1</option><option>10</option><option selected>50</option></select> mm</label>
+  <button data-jog="X-1">X−</button><button data-jog="X1">X+</button>
+  <button data-jog="Y-1">Y−</button><button data-jog="Y1">Y+</button>
+  <button data-jog="Z-1">Z−</button><button data-jog="Z1">Z+</button>
+  |
+  <button id="toFinder">go over the zero seat</button>
+  <button id="zeroXY">zero X/Y</button>
+  <button id="toBoard">go down to the board</button>
+  <button id="zeroZ">zero Z</button>
+  <button id="rigMoved">the rig moved</button>
+</div>
+<div class="bar">
+  <button id="spindle">spindle on/off</button>
+  <button id="run">run</button>
+  <button id="stop">clamp done, go on</button>
+  <button id="pause">pause/resume</button>
+  <button id="slower">feed −10%</button>
+  <button id="abort">abort</button>
+  <button id="lift">lift Z</button>
+  <label>dry-run lift <input id="dry" type="number" value="0" step="1" min="0"></label>
+  <label>sim speed <select id="speed"><option>1</option><option>5</option><option>10</option><option>50</option></select>x</label>
+  |
+  <button data-view="photo">photo angle</button>
+  <button data-view="top">top</button>
+  <button data-view="follow">follow the bit</button>
+  <label><input id="machine" type="checkbox" checked> machine</label>
+  <label><input id="path" type="checkbox" checked> toolpath</label>
+  <label><input id="ghost" type="checkbox" checked> ghost</label>
+  <label><input id="clearance" type="checkbox"> clearance volumes</label>
+  <span id="fps"></span>
+</div>
+<div id="info">loading</div>
+<div id="view"></div>
+<script type="module">
+import {setFixture} from '../fixture.js';
+import {planSheet, passDepths, DEFAULTS} from '../cam.js';
+import {gcode, f3} from '../gcode.js';
+import {sheetsFromNames} from '../dxf.js';
+import {previewProgram} from '../heightmap.js';
+import {connect, RT_FEED_MINUS} from '../grbl.js';
+import {Job, preflight} from '../job.js';
+import {SimGrbl} from '../sim.js';
+import {Twin} from '../twin.js';
+import {ZERO_LIFT} from '../session.js';
+import {View3D} from '../view3d.js';
+import {statusLines, stopPoints, toolpath} from '../viewmodel.js';
+
+const $ = id => document.getElementById(id);
+const DXF_DIR = '../../sheets/';
+const ENDED = ['done', 'error', 'aborted'];
+const TOUCH_Z = -45;                       // machine Z where this harness's bit meets the board (any value in travel)
+const get = async (url, as = 'text') => {
+  const r = await fetch(url, {cache: 'no-store'});
+  if (!r.ok) throw new Error(`${url}: ${r.status}`);
+  return r[as]();
+};
+
+const fx = setFixture(await get('../fixture.json', 'json'));
+const sheets = sheetsFromNames((await get('../sheets.json', 'json')).map(s => s.file));
+for (const k of Object.keys(sheets).sort()) $('sheet').add(new Option(k, k));
+$('sheet').value = 'J';
+
+// The simulator's time moves only in tick(); a wait on its clock is a real wait while it runs.
+const sim = new SimGrbl({realistic: true});
+const speed = () => Number($('speed').value);
+const clock = {now: () => sim.t, sleep: s => new Promise(done => setTimeout(done, s * 1000 / speed()))};
+
+let link = null, job = null, planned = null, said = '', stopSeen = -1, pumping = false, busy = false, wall = performance.now();
+const say = text => { said = text; };
+const report = e => { say(`error: ${e.message}`); console.error(e); };
+
+function tick() {
+  const now = performance.now();
+  let left = Math.min(0.1, (now - wall) / 1000) * speed();
+  wall = now;
+  while (left > 0) {                       // small steps, so a faster clock still gets a report every 0.2 s of its own
+    sim.advance(Math.min(0.05, left));
+    left -= 0.05;
+    link?.poll();
+    pump().catch(report);
+  }
+  if (document.hidden) draw(false);        // no animation frames then, and the twin's queue must not grow
+}
+
+async function pump() {
+  if (!job || pumping) return;
+  pumping = true;
+  try {
+    const j = job;
+    await j.pump(link);
+    if (j.state === 'at_stop' && stopSeen !== j.stopsDone) {
+      stopSeen = j.stopsDone;
+      twin.event('jobStop', {i: j.stopsDone});
+      say(`STOP ${j.stopsDone + 1}: ${j.stopMsg[0]}: ${j.stopMsg[1]}`);
+    }
+    if (ENDED.includes(j.state) && job === j) {
+      twin.event('jobEnd', {completed: j.state === 'done', message: j.message});
+      say(`job ${j.state} after ${j.stopsDone} stops. ${j.message}`);
+      job = null;
+    }
+  } finally {
+    pumping = false;
+  }
+}
+
+const view = new View3D($('view'));
+const twin = new Twin({fx});
+let travelOpts = {};
+view.setSpindle(DEFAULTS);
+
+let frames = 0, since = performance.now(), worst = 0, prevFrame = since;
+function draw(render) {
+  const s = twin.frame(clock.now());
+  view.apply(s, fx);
+  if (!render) return;
+  view.render();
+  const job_ = job ? `job ${job.state}, ${job.doneLines(link)} of ${job.nLines} lines, ${job.label} | ` : '';
+  $('info').textContent = [said, job_ + statusLines(s).at(-1), ...statusLines(s).slice(0, -1)].join('\n');
+}
+function frame() {
+  const now = performance.now();
+  worst = Math.max(worst, now - prevFrame);
+  prevFrame = now;
+  try { draw(true); } catch (e) { report(e); $('info').textContent = said; }   // the loop goes on
+  frames++;
+  if (now - since >= 2000) {
+    const fps = frames * 1000 / (now - since);
+    $('fps').textContent = `${fps.toFixed(0)} fps`;
+    window.dev.fps.push({fps: Number(fps.toFixed(1)), worstMs: Math.round(worst), running: job?.state ?? null,
+      speed: speed(), sheet: planned?.plan.letter});
+    frames = 0;
+    worst = 0;
+    since = now;
+  }
+  requestAnimationFrame(frame);
+}
+
+/** One button's work at a time (abort is not held back by another). */
+const act = (id, fn, always = false) => {
+  $(id).onclick = async () => {
+    if (busy && !always) return say('still busy with the last command');
+    busy = true;
+    try { await fn(); } catch (e) { say(e.message); console.error(e); }
+    busy = false;
+  };
+};
+const command = async (line, timeout) => {
+  const [res] = await link.command(line, timeout);
+  say(`${line}: ${res}`);
+  return res;
+};
+const settle = async () => {
+  await clock.sleep(0.3);
+  await link.waitState(s => s.startsWith('Idle') || s.startsWith('Alarm'), 120);
+};
+
+async function choose() {
+  if (job) return say('a job is running');
+  const letter = $('sheet').value;
+  const dxf = await get(DXF_DIR + sheets[letter].name);
+  const plan = planSheet(letter, {stickout: Number($('stickout').value)}, [], {sheets, dxf: () => dxf});
+  const lines = gcode(plan);
+  planned = {plan, lines, ghost: previewProgram(lines, {T: plan.T, sx: fx.BLANK_X, sy: fx.BLANK_Y, bitD: plan.st.bit_d}).h};
+  twin.event('sheet', {letter, T: plan.T, absent: plan.absent, st: plan.st});
+  view.setSpindle(plan.st);
+  view.setMachine({...travelOpts, settings: plan.st});
+  view.showMachine($('machine').checked);
+  view.setGhost($('ghost').checked ? planned.ghost : null);
+  view.setPlan(toolpath(lines, passDepths(plan.T, plan.st)), stopPoints(lines));
+  view.showPath($('path').checked);
+  say(`sheet ${letter} at stick-out ${plan.st.stickout}: ${plan.pockets.length} pockets, ${stopPoints(lines).length} stops`);
+}
+
+act('plan', choose);
+act('blank', () => { twin.event('newBlank'); say('a new blank'); });
+act('home', () => command('$H', 60));
+act('unlock', () => command('$X'));
+for (const b of document.querySelectorAll('[data-jog]')) {
+  b.onclick = () => {
+    if (job || busy || link.pending.length || !link.state.startsWith('Idle') && !link.state.startsWith('Alarm')) return;
+    const axis = b.dataset.jog[0], d = Number(b.dataset.jog.slice(1)) * Number($('step').value);
+    command(`$J=G91 G21 ${axis}${f3(d)} F${axis === 'Z' ? 300 : 1000}`).catch(report);
+  };
+}
+act('toFinder', async () => {
+  twin.event('zeroStep', {step: 1});
+  const at = twin.rigAt;
+  await command('G53 G0 Z-5');
+  await command(`G53 G0 X${f3(at[0] + fx.ZF_AT)} Y${f3(at[1] + fx.ZF_AT)}`);
+  await settle();
+});
+act('zeroXY', async () => {
+  const at = f3(fx.ZF_AT);
+  if (await command(`G10 L20 P1 X${at} Y${at}`) === 'ok') twin.event('zeroStep', {step: 2});
+});
+act('toBoard', async () => {
+  await command(`G53 G0 Z${TOUCH_Z}`);
+  await settle();
+});
+act('zeroZ', async () => {
+  if (await command('G10 L20 P1 Z0') !== 'ok') return;
+  await link.waitStopped(2);
+  await command(`G90 G54 G0 Z${ZERO_LIFT}`);
+  twin.event('zeroStep', {step: 0});
+});
+act('rigMoved', () => twin.event('rigMoved'));
+act('spindle', () => command(twin.spindleOn ? 'M5' : 'M3 S10000'));
+act('run', async () => {
+  if (job) return say('a job is running');
+  if (!planned) return say('choose a sheet first');
+  const {plan, lines} = planned, dry = Number($('dry').value);
+  const problems = await preflight(link, plan, lines, dry);
+  if (problems.length) return say(`cannot run: ${problems.join('; ')}`);
+  const j = new Job(plan, lines, dry);
+  twin.event('zeroStep', {step: 0});
+  twin.event('jobStart', {lines, dryRun: dry, plan});
+  j.start(link);
+  stopSeen = -1;
+  job = j;
+  say(`running sheet ${plan.letter}`);
+});
+act('stop', async () => {
+  const j = job;
+  if (j?.state !== 'at_stop') return say('not at a stop');
+  const i = j.stopsDone;
+  await j.resumeStop(link);
+  twin.event('clampConfirmed', {i});
+  say(`stop ${i + 1} confirmed`);
+});
+act('pause', () => { job?.toggleHold(link); say(job ? `job ${job.state}` : 'no job'); });
+act('slower', () => { link.realtime(RT_FEED_MINUS); say('feed override down 10%'); });
+act('abort', async () => { await job?.abort(link); }, true);
+act('lift', () => command('G90 G53 G0 Z-1'));
+for (const b of document.querySelectorAll('[data-view]')) b.onclick = () => view.setCamera(b.dataset.view);
+$('machine').onchange = () => view.showMachine($('machine').checked);
+$('path').onchange = () => view.showPath($('path').checked);
+$('ghost').onchange = () => view.setGhost($('ghost').checked ? planned?.ghost ?? null : null);
+$('clearance').onchange = () => view.showClearance($('clearance').checked);
+addEventListener('resize', () => view.resize());
+
+window.dev = {sim, twin, view, fps: [], get job() { return job; }, get link() { return link; }, get said() { return said; }};
+setInterval(tick, 20);
+link = await connect(sim, clock);
+twin.attach(link);
+travelOpts = {travel: twin.travel};
+view.setMachine(travelOpts);
+twin.frame(clock.now());
+view.apply(twin.frame(clock.now()), fx);
+view.setCamera('photo');
+await choose();
+requestAnimationFrame(frame);
+</script>
+</body>
+</html>

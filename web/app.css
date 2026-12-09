@@ -1,0 +1,53 @@
+html, body { margin: 0; height: 100%; background: #1b1d21; color: #ddd; font: 13px system-ui, sans-serif; }
+body { display: flex; flex-direction: column; }
+[hidden] { display: none !important; }
+
+header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 6px 10px; background: #26292f; }
+header .grow { flex: 1; }
+#machine { color: #ffcc00; font-weight: 600; }
+#state { min-width: 5em; padding: 2px 8px; border-radius: 4px; text-align: center; font-weight: 700; color: #111; }
+#state[data-kind=ok] { background: #4cc46a; }
+#state[data-kind=wait] { background: #e8b73a; }
+#state[data-kind=bad] { background: #e4605a; }
+#readout, #fps { font-family: ui-monospace, monospace; white-space: pre; }
+#stop { background: #c62828; border-color: #ff8a80; color: #fff; font-weight: 700; padding: 6px 22px; }
+
+/* Drawn last, at the bottom: it comes and goes with a typed setting, in the middle of the click that applied it, and a
+   banner above the controls moved the button from under the pointer, so the click was lost. */
+#banner { order: 1; padding: 6px 10px; background: #8a5a00; color: #fff; font-weight: 700; }
+#connectBox { padding: 10px; }
+
+main { flex: 1; min-height: 0; display: flex; }
+aside { width: 410px; display: flex; flex-direction: column; gap: 8px; padding: 8px 10px; overflow: auto; }
+section { display: flex; flex-direction: column; gap: 8px; align-items: stretch; }
+#stage { flex: 1; min-width: 0; min-height: 0; position: relative; display: flex; }
+#view { flex: 1; min-width: 0; min-height: 0; overflow: hidden; }
+/* over the view, not above it: a line that comes or goes moves no control */
+#overlay { position: absolute; left: 8px; top: 8px; right: 8px; pointer-events: none; }
+#twinInfo { display: inline-block; padding: 4px 8px; border-radius: 5px; background: #1b1d21cc; }
+#rigMoved { display: block; margin-top: 4px; pointer-events: auto; background: #8a5a00; }
+#views { position: absolute; left: 8px; bottom: 8px; padding: 4px 8px; border-radius: 5px; background: #1b1d21cc; }
+#panel { padding: 8px 10px; overflow: auto; background: #212429; }
+#panel summary { cursor: pointer; }
+#panel[open] { width: 290px; }
+#panel label { display: flex; justify-content: space-between; gap: 8px; align-items: center; padding: 1px 0; }
+#panel input[type=number] { width: 6em; }
+
+h2 { font-size: 14px; margin: 0; }
+h3 { font-size: 13px; margin: 10px 0 4px; }
+p { margin: 0 0 6px; }
+pre { margin: 0; white-space: pre-wrap; font: 12px/1.45 ui-monospace, monospace; }
+#messages { border-top: 1px solid #444; padding-top: 6px; color: #9fd0ff; }
+progress { width: 100%; }
+.warn { color: #e8b73a; }
+
+.row { display: flex; flex-wrap: wrap; gap: 6px; align-items: center; }
+.list { display: flex; flex-direction: column; gap: 4px; }
+.list button { text-align: left; white-space: pre; font-family: ui-monospace, monospace; }
+.jog { display: grid; gap: 6px; grid-template-areas: ". yp . zp" "xm . xp ." ". ym . zm"; }
+
+button { font: inherit; padding: 5px 10px; border: 1px solid #555a63; border-radius: 5px; background: #33373f; color: inherit; cursor: pointer; }
+button:hover:enabled { background: #40454e; }
+button:disabled { opacity: 0.4; cursor: default; }
+button.primary { background: #2f6f4a; border-color: #4cc46a; }
+button.on { border-color: #ffcc00; color: #ffcc00; }
