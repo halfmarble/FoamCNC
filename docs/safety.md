@@ -6,15 +6,19 @@ starting guess for your own machine, not a checked value.
 
 ## The park switch
 
-`web/config.js` exports `PARK = true`. While it is true:
+`web/config.js` exports `PARK = true`, the hosted build's setting. While it is true, and the page does not ask for the
+real controller:
 
 - `makeTransport` in `web/webserial.js`, the one place a connection is made, returns only the simulator;
 - the app never reads `navigator.serial`: no `requestPort`, no `getPorts`, no connect listener, so a port the browser
   was granted earlier cannot be reached either.
 
-Set `PARK` to `false` only on a machine you have checked. When it is false, the page asks the browser for a serial
-port and offers only devices with the USB vendor and product IDs of a CH340 USB-serial bridge (1A86:7523), common on
-GRBL boards; for another bridge, change `CH340` in `web/webserial.js`. The link runs at 115200 baud.
+The real controller is reached only from a working copy that has `web/local.js` (gitignored; it exports
+`REAL_CNC_TOGGLE = true`). Then the header shows a "Connect CNC (over USB)" button. The page stays on the simulator
+until that button is pressed and its confirmation accepted. "Disconnect CNC" reloads the page, and is refused while a job, the spindle test, a moving machine or a command still running (homing included) holds the link; the page says why. The bundle script leaves that
+file out, and aborts if it finds it. The page asks the browser for a serial port and offers only
+devices with the USB vendor and product IDs of a CH340 USB-serial bridge (1A86:7523), common on GRBL boards; for
+another bridge, change `CH340` in `web/webserial.js`. The link runs at 115200 baud.
 
 ## Before a first real cut
 

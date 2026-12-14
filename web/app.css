@@ -5,10 +5,9 @@ body { display: flex; flex-direction: column; }
 header { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; padding: 6px 10px; background: #26292f; }
 header .grow { flex: 1; }
 #machine { color: #ffcc00; font-weight: 600; }
-#state { min-width: 5em; padding: 2px 8px; border-radius: 4px; text-align: center; font-weight: 700; color: #111; }
-#state[data-kind=ok] { background: #4cc46a; }
-#state[data-kind=wait] { background: #e8b73a; }
-#state[data-kind=bad] { background: #e4605a; }
+#state { min-width: 5em; padding: 2px 8px; text-align: center; font-weight: 700; color: #ffcc00; }
+#state[data-kind=bad] { color: #e4605a; }
+#unlockTop { color: #ffcc00; border-color: #ffcc00; }
 #readout, #fps { font-family: ui-monospace, monospace; white-space: pre; }
 #stop { background: #c62828; border-color: #ff8a80; color: #fff; font-weight: 700; padding: 6px 22px; }
 

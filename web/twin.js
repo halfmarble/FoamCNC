@@ -138,10 +138,12 @@ export class Twin {
     /** @type {any[] | null} */
     this._obs = null;
     this.zeroStep = 0;
-    const saved = store.get(this._key());
+    // A serial machine's rig starts at the centred place and stays there until the operator sets the zero: a place
+    // remembered from an earlier zero is not reused on connect, since a zero taken before homing would then reappear.
+    const saved = machine === 'sim' ? store.get(this._key()) : null;
     this.rigFromZero = Boolean(saved?.fromZero);
     // The simulator's rig is imaginary: a place remembered from an older fixture can leave the zero seat outside the
-    // travel, so it is not used. A serial machine's rig is real and stays where it was zeroed.
+    // travel, so it is not used.
     const unreachable = machine === 'sim' && saved?.at &&
       [0, 1].some(k => saved.at[k] + fx.ZF_AT < -TRAVEL[k] || saved.at[k] + fx.ZF_AT > 0);
     if (unreachable) this.rigFromZero = false;
@@ -201,7 +203,7 @@ export class Twin {
   attach(g) {
     this.detach();
     this.g = g;
-    if (!this.rigFromZero && !this.store.get(this._key())) this.rigAt = this._centred();
+    if (!this.rigFromZero && !(this.machine === 'sim' && this.store.get(this._key()))) this.rigAt = this._centred();
     const q = this.queue, now = () => g.clock.now();
     this._detach = g.observe({
       status: s => { q.push({k: 'status', t: s.t, s}); },

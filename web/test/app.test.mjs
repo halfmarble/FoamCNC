@@ -12,7 +12,8 @@ import {Session, ZERO_LIFT} from '../session.js';
 import {Twin, homingPose} from '../twin.js';
 import {previewProgram} from '../heightmap.js';
 import {tickClock, Trace, connectMachine, onSerialData, holdPortLock, keyAction, wirePageEvents, wakeKeeper,
-  TwinFeed, rigStore, typingIn, sourceOf, noteAction, zeroTexts, advanceSim, SIM_SLICE} from '../app.js';
+  TwinFeed, rigStore, typingIn, sourceOf, noteAction, zeroTexts, advanceSim, SIM_SLICE, fetchFile, FETCH_TRIES, FETCH_WAIT_MS,
+  settingsLine} from '../app.js';
 import {DXF_DIR} from './paths.helper.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -23,10 +24,22 @@ export default async function (t) {
   const src = {sheets: sheetsFromNames(readdirSync(DXF_DIR)), dxf: n => readFileSync(join(DXF_DIR, n), 'utf8'), dir: DXF_DIR};
   const key = (mode, k, more = {}) => JSON.stringify(keyAction(mode, {key: k, ...more}));
   const is = (mode, k, want, more) => key(mode, k, more) === JSON.stringify(want);
+  const off = settingsLine({20: 0, 21: 1, 22: 1, 130: 401, 131: 381, 132: 56}, 'CNC');
+  c('the connect log line is exact with soft limits OFF: each key from its own value, the source named',
+    off === 'controller settings read at connect (CNC): soft limits $20=0 (OFF: turn on ($20=1) after homing), hard limits $21=1, ' +
+      'homing $22=1, travel $130/$131/$132=401/381/56', off);
+  const on = settingsLine({20: 1, 21: 0, 22: 3, 130: 400, 131: 380, 132: 55}, 'simulator');
+  c('the connect log line is exact with soft limits on: $20=1 (on), $21 and $22 from their own keys',
+    on === 'controller settings read at connect (simulator): soft limits $20=1 (on), hard limits $21=0, ' +
+      'homing $22=3, travel $130/$131/$132=400/380/55', on);
+  c('the connect log line says unknown when $20 was not read', settingsLine({}, 'simulator').includes('soft limits $20=? (unknown)'), settingsLine({}, 'simulator'));
+  const callSite = readFileSync(join(here, '..', 'app.js'), 'utf8');
+  c('the connect log line is written right after the session is created, with its source',
+    callSite.includes("zeroFirst: m.kind !== 'sim'});\n      session.say(settingsLine(m.g.settings, m.kind === 'sim' ? 'simulator' : 'CNC'));"), 'app.js call site');
 
   // ---- keys ---------------------------------------------------------------------------------------------------
-  c('menu keys: 1 zero, 2 home, 3 unlock, c picks sheet C', is('menu', '1', {type: 'zero'}) && is('menu', '2', {type: 'home'}) &&
-    is('menu', '3', {type: 'unlock'}) && is('menu', 'c', {type: 'sheet', letter: 'C'}), key('menu', 'c'));
+  c('menu keys: 1 zero, 2 home, 3 home and set the zero, c picks sheet C', is('menu', '1', {type: 'zero'}) && is('menu', '2', {type: 'home'}) &&
+    is('menu', '3', {type: 'simSetup'}) && is('menu', 'c', {type: 'sheet', letter: 'C'}), key('menu', 'c'));
   c('home question keys: Y homes, N and Esc cancel; 2, Enter, Space and a held Y do not confirm',
     is('home', 'y', {type: 'homeYes'}) && is('home', 'n', {type: 'no'}) && is('home', 'Escape', {type: 'back'}) &&
     ['2', 'Enter', ' '].every(k => keyAction('home', {key: k}) === null) && keyAction('home', {key: 'y', repeat: true}) === null);
@@ -56,6 +69,11 @@ export default async function (t) {
     const moved = zeroTexts('zero1', {...fx, ZF_AT: -30}).confirm;
     c('zero step 1 numbers come from the fixture, not from the words', moved.includes('X-30 Y-30'), moved);
     const page = readFileSync(join(here, '..', 'app.js'), 'utf8');
+    // the real port is requested only from the Connect click or the header switch turned ON: the gate term, those calls, and the boot call
+    c('the real-CNC gate: only the Connect click or the confirmed header switch passes true, boot passes false, OFF is refused by canLeave',
+      page.includes('const real = fromButton === true && localToggle && $(\'realCnc\').checked;') &&
+      page.includes("$('connect').addEventListener('click', () => connectNow(true));") &&
+      page.includes('await connectNow(false);') && page.includes("$('realBtn').addEventListener('click'") && page.includes('window.confirm(') && page.includes('session?.canLeave()') && (page.match(/connectNow\(/g) || []).length === 4);
     const words = page.split("'SET THE ZERO, step 1 of 2").length - 1;
     c('the page draws zeroTexts, and the zero words live only there',
       page.includes('const z = zeroTexts(mode, fx);') && page.includes("text('zeroTitle', z.title)") &&
@@ -94,7 +112,7 @@ export default async function (t) {
   const buttons = new Set([...html.matchAll(/data-a="(\w+)"/g)].map(m => m[1]));
   const fromKeys = new Set();
   for (const mode of ['menu', 'home', 'zero1', 'zero2', 'plan', 'check', 'run', 'end']) {
-    for (const k of ['1', '2', '3', '4', 'r', 'y', 'n', 'p', ' ', 'c', '+', '-', '0', 'a', 'l', 'z', 'Enter', 'Escape', 'ArrowUp']) {
+    for (const k of ['1', '2', '3', '4', 'r', 'y', 'n', 'p', ' ', 'c', '+', '-', '0', 'a', 'l', 'z', 'Enter', 'Escape', 'ArrowUp', 'u']) {
       const a = keyAction(mode, {key: k});
       if (a && a.type !== 'sheet') fromKeys.add(a.type);          // the sheet buttons are made by the page
     }
@@ -112,6 +130,50 @@ export default async function (t) {
     const early = woke;
     now = 0.5; clock.fire(); await null;
     c('a sleep ends at the first tick at or after its time, not before', early === 0 && woke === 1, `${early} ${woke}`);
+  }
+
+  // ---- the page's data files: a dropped request is sent again ----------------------------------------------------
+  {
+    // answers: 'reset' rejects as a dropped connection does in the browser; a number is an answer with that status
+    const net = answers => {
+      const calls = [], waits = [];
+      const fetch = async (url, opts) => {
+        calls.push(`${url} ${opts?.cache}`);
+        const a = answers[Math.min(calls.length, answers.length) - 1];
+        if (a === 'reset') throw new TypeError('Failed to fetch');
+        return {ok: a === 200, status: a, text: async () => 'body', json: async () => JSON.parse('{')};
+      };
+      return {calls, waits, opts: {fetch, wait: async ms => { waits.push(ms); }}};
+    };
+    const err = async p => { try { await p; return null; } catch (e) { return e; } };
+    let n = net(['reset', 200]);
+    const got = await fetchFile('../sheets/a.dxf', 'text', n.opts);
+    c('a request dropped once is sent again, after a wait, and its file returned', got === 'body' && n.calls.length === 2 &&
+      n.calls.every(s => s === '../sheets/a.dxf no-store') && JSON.stringify(n.waits) === JSON.stringify([FETCH_WAIT_MS]),
+      `${got} ${n.calls} waits ${n.waits}`);
+    n = net(['reset']);
+    let e = await err(fetchFile('../sheets/a.dxf', 'text', n.opts));
+    c(`a request dropped every time is sent ${FETCH_TRIES} times, then the error names the file`,
+      FETCH_TRIES === 3 && n.calls.length === FETCH_TRIES && JSON.stringify(n.waits) === JSON.stringify([FETCH_WAIT_MS, 2 * FETCH_WAIT_MS]) &&
+      /^\.\.\/sheets\/a\.dxf did not load \(Failed to fetch\) in 3 tries: reload the page$/.test(e?.message),
+      `${n.calls.length} waits ${n.waits} ${e?.message}`);
+    n = net([404]);
+    e = await err(fetchFile('../sheets/a.dxf', 'text', n.opts));
+    c('a 404 is not sent again', n.calls.length === 1 && e?.message === '../sheets/a.dxf: 404', `${n.calls.length} ${e?.message}`);
+    n = net([200]);
+    e = await err(fetchFile('sheets.json', 'json', n.opts));
+    c('a file that does not parse is not sent again', n.calls.length === 1 && e instanceof SyntaxError, `${n.calls.length} ${e}`);
+    // loadData runs only in the browser: its source is read to see that every file it loads goes through fetchFile
+    const code = readFileSync(join(here, '..', 'app.js'), 'utf8');
+    const body = /\nasync function loadData\(\) \{\n([\s\S]*?)\n\}\n/.exec(code)?.[1] ?? '';
+    const through = body.match(/\bfetchFile\(/g)?.length ?? 0, raw = body.match(/\bfetch\(/g)?.length ?? 0;
+    c('loadData loads its four kinds of file through fetchFile and calls fetch itself nowhere', through === 4 && raw === 0,
+      `${through} fetchFile, ${raw} fetch, body ${body.length} chars`);
+    // a real machine's session needs a zero on this connection (session.js _preflight); the option is set once, in its Session
+    const zf = code.split("zeroFirst: m.kind !== 'sim'").length - 1;
+    const inSession = /new Session\(\{[^}]*zeroFirst: m\.kind !== 'sim'/.test(code);
+    c('app.js gives the session zeroFirst for a real machine only, in its one new Session(...) call', zf === 1 && inSession,
+      `${zf} occurrences, in new Session: ${inSession}`);
   }
 
   // ---- the connect path, PARK set ------------------------------------------------------------

@@ -69,7 +69,12 @@ cat > "$OUT/index.html" <<'HTML'
 HTML
 
 mkdir -p "$OUT/web" "$OUT/sheets" "$OUT/fixture"
-/usr/bin/rsync -a --exclude='.DS_Store' --exclude='/test/' --exclude='/dev/' "$ROOT/web/" "$OUT/web/"
+/usr/bin/rsync -a --exclude='.DS_Store' --exclude='/test/' --exclude='/dev/' --exclude='/local.js' "$ROOT/web/" "$OUT/web/"
+if [ -e "$OUT/web/local.js" ]; then
+    echo "ABORT: web/local.js (the local toggle) would reach the bundle." >&2
+    find "$OUT" -mindepth 1 -delete
+    exit 1
+fi
 find "$ROOT/sheets" -maxdepth 1 -type f -name '*.dxf' -exec /bin/cp -f {} "$OUT/sheets/" \;
 /bin/cp -f "$ROOT/fixture/build_cnc_foam_fixture.py" "$OUT/fixture/build_cnc_foam_fixture.py"
 

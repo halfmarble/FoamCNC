@@ -24,6 +24,8 @@ export const STEPS = [0.1, 1.0, 10.0];
 export const HIDE_SPINDLE_S = 30.0;      // hidden this long while held: stop the spindle
 export const RESTART_WAIT_S = 5.0;       // for a report that shows the spindle on again
 export const SIM_Z_TOP = -1.0;           // machine Z homing leaves the head at ($27 pull-off 1): the button's lift when it does not home
+export const NOT_HOMED_ZERO = 'Zero not set: the machine is not homed in this session. Home first (Escape, then key 2, $H). In Alarm, jogging needs an unlock first (the Clear (unlock) button or key u, $X).';
+export const NOT_ZEROED_HERE = 'no zero set on this connection: set the zero (key 1) before a run; the rig is not placed until then';
 export const ZERO_LIFT = 10.0;          // mm the bit lifts to after Z0 is set: at 5 the tip is still inside the zero seat's cone
 export const SIM_Z0 = -45.0;            // machine Z the simulator's button takes as the spoilboard
 
@@ -49,20 +51,23 @@ export class Session {
   /** g: a connected grbl.js link; fx: fixture.json, already given to setFixture; src: planSheet's {sheets, dxf, dir}.
    *  simRig: for the SIMULATOR only: places its rig and returns the datum corner's machine [x, y]; without it there is
    *  no 'simSetup' action. */
-  constructor({g, fx, src, settings = {}, log = () => {}, simRig = null}) {
+  constructor({g, fx, src, settings = {}, log = () => {}, simRig = null, zeroFirst = false}) {
     this.g = g;
     this.fx = fx;
     this.src = src;
     this.log = log;
     this.simRig = simRig;
+    this.zeroFirst = zeroFirst;          // a real machine: a run needs a zero set on this connection (the app sets it)
     this.mode = 'menu';
     this.messages = [];
+    this.messageTimes = [];              // HH:MM:SS of each message, the same index: the log shows when each line was written
     this.settings = freeze({st: {...DEFAULTS}, dryRun: 0, absent: []});
     this.planned = null;                 // {plan, lines, settings} of the plan on screen
     this.job = null;
     this.jobDryRun = 0;                  // the dry-run lift the job on screen was built with
     this.step = 1.0;
     this.xySet = false;                  // X/Y set at the zero seat in this session: Z0 alone is offered
+    this.z0Here = false;                 // Z0 set in this session: with xySet, the zero a run needs (zeroFirst)
     this.items = [];
     this.checkI = 0;
     this.spin = false;                   // M3 sent from the checklist and not yet followed by M5
@@ -77,9 +82,10 @@ export class Session {
     if (Object.keys(settings).length) this.setSettings(settings);
   }
 
-  say(s) { this.messages.push(s); this.log('# ' + s); }
+  say(s) { this.messages.push(s); this.messageTimes.push(new Date().toTimeString().slice(0, 8)); this.log('# ' + s); }
 
   get sheet() { return this.planned?.plan.letter ?? null; }
+  get alarmed() { return this.g.state.startsWith('Alarm'); }
   /** The settings panel is disabled: from the checklist to the end of the run, and while the controller is awaited. */
   get locked() { return this.mode === 'check' || this.mode === 'run' || this.busy !== null || this.aborting > 0; }
   get jobActive() { return this.job !== null && ACTIVE.includes(this.job.state); }
@@ -216,6 +222,17 @@ export class Session {
   }
 
   // ---- actions ------------------------------------------------------------------------------------------------
+  /** $X from any screen (the header button): sent only in Alarm, where jogging is refused until unlocked. */
+  async _unlockHere() {
+    if (!this.alarmed) { this.say('Unlock is only needed in Alarm: nothing sent.'); return false; }
+    this.busy = 'unlock';
+    try {
+      const [res] = await this.g.command('$X');
+      this.say(`$X: ${res}. Unlocked for jogging only: a run still needs homing.`);
+      return true;
+    } finally { this.busy = null; }
+  }
+
   async dispatch(action) {
     const a = typeof action === 'string' ? {type: action} : action;
     if (a.type === 'abort') {
@@ -223,6 +240,7 @@ export class Session {
       try { return await this._abort(); } finally { this.aborting--; }
     }
     if (this.busy !== null || this.aborting) return false;
+    if (a.type === 'unlockHeader') return this._unlockHere();
     const handler = {menu: this._menu, home: this._home, zero1: this._zero, zero2: this._zero, plan: this._plan, check: this._check,
       run: this._run, end: this._run}[this.mode];
     this.busy = a.type;
@@ -267,7 +285,9 @@ export class Session {
       const [res] = await g.command('$X');
       this.say(`$X: ${res}. Unlocked for jogging only: a run still needs homing.`);
     } else if (a.type === 'zero') {
+      // The screen opens unhomed too: its jog keys are the only way to move the head off a pressed switch.
       this.mode = 'zero1';
+      if (!g.homed) this.say(NOT_HOMED_ZERO);
     } else if (a.type === 'sheet') {
       this._pick(a.letter);
     } else if (a.type === 'simSetup' && this.simRig) {
@@ -345,6 +365,8 @@ export class Session {
 
   async _zero(a) {
     const g = this.g, s = this.step, n = this.aborts;
+    // A zero taken before homing (or after an alarm dropped homed) sets the work origin from an unknown position.
+    if ((a.type === 'confirm' || a.type === 'zOnly') && !g.homed) { this.say(NOT_HOMED_ZERO); return; }
     if (a.type === 'back') { g.realtime(RT_JOG_CANCEL); this.mode = 'menu'; }
     else if (a.type === 'jog') {
       if (!Object.hasOwn(JOG, a.axis) || (a.dir !== 1 && a.dir !== -1)) return false;
@@ -377,6 +399,7 @@ export class Session {
           'this is not the spoilboard. Lower the bit onto it and confirm again.');
       } else {
         [res] = await g.command(`G90 G54 G0 Z${ZERO_LIFT}`);
+        this.z0Here = true;              // the zero step is finished only here: a Z0 that is not on the spoilboard does not count
         this.mode = 'menu';
         this.say((res === 'ok' ? 'Zero set; bit lifted to Z' + ZERO_LIFT + '. ' : `Zero set; the lift to Z${ZERO_LIFT} answered ${res}: check the machine. `) +
           'Pick a sheet (C-K).');
@@ -399,6 +422,8 @@ export class Session {
   async _preflight() {
     const {plan, lines, settings} = this.planned;
     const probs = await preflight(this.g, plan, lines, settings.dryRun);
+    // A real machine's rig is at the centred place until a zero is set on this connection; the stored G54 may be from before homing.
+    if (this.zeroFirst && !(this.xySet && this.z0Here)) probs.push(NOT_ZEROED_HERE);
     for (const p of probs) this.say('Cannot run: ' + p);
     return probs.length === 0;
   }

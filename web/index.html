@@ -18,11 +18,14 @@
   <strong>FoamCNC</strong>
   <span id="machine">not connected</span>
   <span id="state" data-kind="bad">?</span>
+  <button id="stop" data-a="abort" title="feed hold, then reset. Not an e-stop.">STOP</button>
+  <button id="realBtn" hidden>Connect CNC (over USB)</button>
+  <button id="unlockTop" data-a="unlockHeader" title="$X: unlocks an Alarm so jogging works. Only in Alarm." disabled>Clear (unlock)</button>
+  <label id="speedBox" hidden>sim speed <select id="speed"></select></label>
   <span id="readout"></span>
   <span class="grow"></span>
-  <label id="speedBox" hidden>sim speed <select id="speed"></select></label>
+  <input type="checkbox" id="realCnc" autocomplete="off" hidden>
   <span id="fps"></span>
-  <button id="stop" data-a="abort" title="feed hold, then reset. Not an e-stop.">STOP</button>
 </header>
 <div id="banner" role="alert" hidden></div>
 
@@ -38,9 +41,8 @@
       <div class="row">
         <button data-a="zero">1: set the zero</button>
         <button data-a="home">2: home ($H)</button>
-        <button data-a="unlock">3: unlock ($X)</button>
       </div>
-      <button id="simSetup" data-a="simSetup" class="primary" hidden>4: simulator: home and set the zero for me</button>
+      <button id="simSetup" data-a="simSetup" class="primary" hidden>3: home and set the zero</button>
       <p>Pick a sheet (C-K):</p>
       <div id="sheets" class="list"></div>
     </section>

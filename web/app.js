@@ -12,7 +12,6 @@
 // A hidden tab's ticks DO stall (Chrome: gaps up to 26 s between the page's ticks and
 // 35.8 s in a probe Worker's own timer, none in the first 38 s hidden). The feed hold on hiding does not wait for a tick (it is sent from the visibility event) and the spindle
 // stop went out at 30.0-30.2 s in three runs, but a stall that covered the 30 s mark would delay it by its length.
-import {PARK} from './config.js';
 import {makeTransport} from './webserial.js';
 import {connect, RT_STATUS} from './grbl.js';
 import {Session, STEPS, ZERO_LIFT} from './session.js';
@@ -88,9 +87,17 @@ export class Trace {
 }
 
 // ---- the machine ----------------------------------------------------------------------------------------------
+/** The settings a run depends on, from the controller's `$$` read at connect, as one log line. */
+export function settingsLine(settings, source) {
+  const v = k => settings[k] ?? '?';
+  const soft = settings[20] === 1 ? 'on' : settings[20] === 0 ? 'OFF: turn on ($20=1) after homing' : 'unknown';
+  return `controller settings read at connect (${source}): soft limits $20=${v(20)} (${soft}), hard limits $21=${v(21)}, ` +
+    `homing $22=${v(22)}, travel $130/$131/$132=${v(130)}/${v(131)}/${v(132)}`;
+}
+
 /** The app's connect path. `onTransport` is called before connect(): the simulator has to be ticking by then. */
-export async function connectMachine({clock, trace, log, onTransport = () => {}, sim}) {
-  const {kind, transport, parked} = await makeTransport('serial', {sim});  // PARK set: the simulator, whatever is asked
+export async function connectMachine({clock, trace, log, onTransport = () => {}, sim, real = false}) {
+  const {kind, transport, parked} = await makeTransport('serial', {sim, real});  // PARK set: the simulator unless real is asked
   if (trace) {
     const write = transport.write.bind(transport);
     transport.write = data => { trace.write(data, clock.now()); return write(data); };
@@ -137,7 +144,7 @@ const RUN_KEYS = {
   0: {type: 'feed100'}, a: {type: 'abort'}, l: {type: 'lift'}, Escape: {type: 'back'},
 };
 const KEYS = {
-  menu: {1: {type: 'zero'}, 2: {type: 'home'}, 3: {type: 'unlock'}, 4: {type: 'simSetup'}, a: {type: 'abort'}, Escape: {type: 'abort'}},
+  menu: {1: {type: 'zero'}, 2: {type: 'home'}, 3: {type: 'simSetup'}, a: {type: 'abort'}, Escape: {type: 'abort'}},
   home: {y: {type: 'homeYes'}, n: {type: 'no'}, Escape: {type: 'back'}, a: {type: 'abort'}},
   zero1: ZERO_KEYS, zero2: ZERO_KEYS,
   plan: {r: {type: 'run'}, a: {type: 'abort'}, Escape: {type: 'back'}},
@@ -153,6 +160,7 @@ export function keyAction(mode, e) {
   if (!map) return null;
   let action = Object.hasOwn(map, key) ? map[key] : null;
   if (!action && mode === 'menu' && /^[b-k]$/.test(key)) action = {type: 'sheet', letter: key.toUpperCase()};
+  if (!action && key === 'u') action = {type: 'unlockHeader'};          // the header Unlock button, on every screen
   if (!action || (e.repeat && action.type !== 'jog')) return null;
   return action;
 }
@@ -174,7 +182,7 @@ export function sourceOf(e) {
  *  page, so an unexpected move names the key or button that asked for it. */
 export function noteAction(trace, t, action, source, say) {
   trace.note(t, `act ${action.type} <- ${source}`);
-  if (['home', 'homeYes', 'zero', 'unlock', 'simSetup'].includes(action.type)) say(`${action.type}: asked by ${source}`);
+  if (['home', 'homeYes', 'zero', 'unlock', 'unlockHeader', 'simSetup'].includes(action.type)) say(`${action.type}: asked by ${source}`);
 }
 
 // ---- page events ----------------------------------------------------------------------------------------------
@@ -314,21 +322,37 @@ const SETTING_NOTE = {
 const DXF_DIR = '../sheets/';
 const BUILDER = '../fixture/build_cnc_foam_fixture.py';
 
-async function get(url, as = 'text') {
-  const r = await fetch(url, {cache: 'no-store'});
-  if (!r.ok) throw new Error(`${url}: ${r.status}`);
-  return r[as]();
+export const FETCH_TRIES = 3, FETCH_WAIT_MS = 250;
+
+/** One data file. A request the network drops (a reset connection: fetch or the body read rejects with a TypeError)
+ * is sent again, FETCH_TRIES times in all, the waits growing; an answer that is not ok (a 404) or does not parse is
+ * not. The final error names the file. */
+export async function fetchFile(url, as = 'text', {fetch = globalThis.fetch, wait = ms => new Promise(r => setTimeout(r, ms))} = {}) {
+  for (let i = 1; ; i++) {
+    let r, body;
+    try {
+      r = await fetch(url, {cache: 'no-store'});
+      if (r.ok) body = await r[as]();
+    } catch (e) {
+      if (!(e instanceof TypeError)) throw e;
+      if (i >= FETCH_TRIES) throw new Error(`${url} did not load (${e.message}) in ${i} tries: reload the page`);
+      await wait(FETCH_WAIT_MS * i);
+      continue;
+    }
+    if (!r.ok) throw new Error(`${url}: ${r.status}`);
+    return body;
+  }
 }
 
 /** The staleness guard, then the sheets and their DXFs. */
 async function loadData() {
-  const fx = setFixture(await get('fixture.json', 'json'));
-  const bytes = await get(BUILDER, 'arrayBuffer');
+  const fx = setFixture(await fetchFile('fixture.json', 'json'));
+  const bytes = await fetchFile(BUILDER, 'arrayBuffer');
   const sha = [...new Uint8Array(await crypto.subtle.digest('SHA-256', bytes))].map(b => b.toString(16).padStart(2, '0')).join('');
   if (sha !== fx.builder_sha256) throw new Error('the fixture changed: regenerate fixture.json');
-  const sheets = sheetsFromNames((await get('sheets.json', 'json')).map(s => s.file));
+  const sheets = sheetsFromNames((await fetchFile('sheets.json', 'json')).map(s => s.file));
   const dxf = {};
-  await Promise.all(Object.values(sheets).map(async s => { dxf[s.name] = await get(DXF_DIR + s.name); }));
+  await Promise.all(Object.values(sheets).map(async s => { dxf[s.name] = await fetchFile(DXF_DIR + s.name); }));
   return {fx, src: {sheets, dxf, dir: DXF_DIR}};
 }
 
@@ -385,10 +409,22 @@ async function boot() {
   wirePageEvents(document, window, () => session, what => trace.note(clock.now(), what));
 
   // ---- connect ------------------------------------------------------------------------------------------------
-  let locked = false, connecting = false;
-  async function connectNow() {
+  // web/local.js exists only in a working copy (gitignored, left out of the bundle). Without it, or
+  // without REAL_CNC_TOGGLE true, the Connect button stays hidden and the page is the simulator, as in the hosted build.
+  const localToggle = await import('./local.js').then(m => m.REAL_CNC_TOGGLE === true, () => false);
+  let locked = false, connecting = false, onRealCnc = false;
+  // the header button reads what the link is: a real port connected, or the simulator (the button then asks to connect)
+  function syncRealBtn() {
+    const b = $('realBtn');
+    b.hidden = !localToggle;
+    b.textContent = onRealCnc ? 'Disconnect CNC' : 'Connect CNC (over USB)';
+    b.disabled = connecting;
+  }
+  syncRealBtn();
+  async function connectNow(fromButton) {
     if (connecting) return;
     connecting = true;
+    syncRealBtn();
     $('connect').disabled = true;
     text('connectInfo', 'Connecting...');
     try {
@@ -398,7 +434,9 @@ async function boot() {
       session = null; sim = null;
       await port?.close?.();             // a link lost to an error can leave the port open ("port busy")
       port = null;
-      const m = await connectMachine({clock, trace, sim: {realistic: true},
+      // the real port only from a press of Connect (confirmed), in a copy with the toggle on; the page's own connect at boot (fromButton not true) is always the simulator
+      const real = fromButton === true && localToggle && $('realCnc').checked;
+      const m = await connectMachine({clock, trace, sim: {realistic: true}, real,
         onTransport: (kind, t) => { sim = kind === 'sim' ? t : null; }});
       port = m.transport;
       // read inside rigStore's try: a browser that blocks storage throws on the name itself
@@ -409,11 +447,13 @@ async function boot() {
       view?.setGhost(null);
       const t = twin;
       const simRig = m.kind === 'sim' ? () => { t.event('rigCentred'); return t.centred; } : null;
-      session = new Session({g: m.g, fx, src, settings, simRig});
+      session = new Session({g: m.g, fx, src, settings, simRig, zeroFirst: m.kind !== 'sim'});
+      session.say(settingsLine(m.g.settings, m.kind === 'sim' ? 'simulator' : 'CNC'));
       for (const s of messages.splice(0)) session.say(s);
       onSerialData(m.transport, tick);
       if (document.visibilityState === 'hidden') session.hidden();
-      text('machine', m.kind === 'sim' ? (PARK ? 'SIMULATOR (the CNC is parked)' : 'SIMULATOR') : 'CNC');
+      text('machine', m.kind === 'sim' ? 'SIMULATOR' : 'CNC');
+      onRealCnc = m.kind !== 'sim';
       $('speedBox').hidden = m.kind !== 'sim';
       syncSettings();
       text('connectInfo', '');
@@ -421,6 +461,8 @@ async function boot() {
       text('connectInfo', `Not connected: ${e.message}`);
     } finally {
       connecting = false;
+      $('realCnc').checked = false;      // the request is spent: a later Connect press is the simulator
+      syncRealBtn();
       $('connect').disabled = false;
     }
   }
@@ -459,7 +501,23 @@ async function boot() {
     if (action || (e.key === 'Enter' || e.key === ' ')) e.preventDefault();      // never also work a focused control
     if (action) act(action, sourceOf(e));
   });
-  $('connect').addEventListener('click', connectNow);
+  $('connect').addEventListener('click', () => connectNow(true));
+  // the header button: "Connect" asks once, then connects the real port; "Disconnect" reloads, so the page starts parked again
+  $('realBtn').addEventListener('click', async () => {
+    if (!onRealCnc) {
+      if (!localToggle || !window.confirm('Connect to the real CNC over USB? Only if you have checked docs/safety.md. The machine can move.')) return;
+      $('realCnc').checked = true;
+      await connectNow(true);
+      return;
+    }
+    // a job, the spindle test, a moving machine, or a command still running (homing sends no status while it runs) keeps the real link
+    const can = session?.canLeave();
+    if (session && (session.busy !== null || (can && !can.ok))) {
+      say(can?.why || 'A command is still running: wait for it to finish, or press STOP.');
+      return;
+    }
+    location.reload();
+  });
   for (const v of SPEEDS) $('speed').add(new Option(`${v}x`, v));
   $('speed').addEventListener('change', () => { speed = Number($('speed').value); });
   for (const b of document.querySelectorAll('button[data-view]')) b.addEventListener('click', () => view?.setCamera(b.dataset.view));
@@ -505,7 +563,7 @@ async function boot() {
   }
 
   // ---- drawing ------------------------------------------------------------------------------------------------
-  let described = null, frames = 0, since = performance.now(), fps = 0, minFps = null, logged = -1;
+  let described = null, frames = 0, since = performance.now(), fps = 0, minFps = null, logged = -1, loggedFor = null;
   const show = (id, on) => { $(id).hidden = !on; };
 
   function drawPanel() {
@@ -518,7 +576,8 @@ async function boot() {
     const stale = g.stale();
     const w = g.wpos(), fs = (g.status.FS ?? '0,0').split(',');
     const homing = s.busy === 'homing';  // GRBL answers no status query while it homes
-    text('state', g.lost ? 'LINK LOST' : homing && stale >= 1 ? `HOMING ${stale.toFixed(0)} s` : stale < 2 ? g.state : `NO STATUS ${stale.toFixed(0)} s`);
+    const alarm = /^Alarm/.test(g.state);
+    text('state', g.lost ? 'LINK LOST' : homing && stale >= 1 ? `HOMING ${stale.toFixed(0)} s` : stale < 2 ? (alarm ? '!ALARM!' : g.state) : `NO STATUS ${stale.toFixed(0)} s`);
     $('state').dataset.kind = homing && !g.lost ? 'wait' : /^(Idle|Run|Jog)/.test(g.state) ? 'ok' : /^(Hold|Home)/.test(g.state) ? 'wait' : 'bad';
     text('readout', `work ${w ? `X ${w[0].toFixed(2)} Y ${w[1].toFixed(2)} Z ${w[2].toFixed(2)}` : '?'}   ` +
       `feed ${fs[0]} mm/min   spindle ${fs[1] ?? 0} rpm   override ${(g.status.Ov ?? '100').split(',')[0]}%`);
@@ -558,10 +617,12 @@ async function boot() {
       enable('lift', j.state === 'error' || j.state === 'aborted');
       enable('back', !s.jobActive);
     }
+    $('unlockTop').disabled = busy;      // enabled unless busy: outside Alarm a press says so and sends no $X (session._unlockHere)
     for (const el of document.querySelectorAll('#settings input, #clamps input')) el.disabled = s.locked;
-    if (logged !== s.messages.length) {
+    if (logged !== s.messages.length || loggedFor !== s) {      // a new session (a switch to the CNC) redraws its own lines
       logged = s.messages.length;
-      $('messages').textContent = s.messages.slice(-12).reverse().join('\n');
+      loggedFor = s;
+      $('messages').textContent = s.messages.map((m, i) => `${s.messageTimes[i]} ${m}`).slice(-12).reverse().join('\n');
     }
   }
 
@@ -620,7 +681,7 @@ async function boot() {
     get fps() { return {now: fps, minWhileRunning: minFps}; }, trace, clock,
     resetStats() { trace.reset(); minFps = null; },
   };
-  await connectNow();
+  await connectNow(false);            // the page's own connect at load: always the simulator
 }
 
 if (typeof document !== 'undefined') boot().catch(e => console.error(e));

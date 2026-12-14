@@ -75,16 +75,20 @@ export class WebSerialTransport {
 
 /**
  * kind 'sim' or 'serial'. Resolves to {kind, transport, clock, parked}. While PARK (config.js) is set the answer is
- * the simulator whatever `kind` or `opts` say, and nothing of the browser is read. Only config.js PARK is honoured.
+ * the simulator, except that kind 'serial' with `opts.real` (set only by app.js in a working copy) reaches the browser's
+ * serial object. Otherwise nothing of the browser is read.
  */
 export function makeTransport(kind, opts = {}) {
-  if (PARK) return _makeTransportFor(true, kind, opts);                       // reads nothing of the browser
+  // PARK holds the hosted build: only a page that asks for the real controller (opts.real, set by app.js only when the
+  // local-only toggle file web/local.js is present) reaches the browser's serial object.
+  const real = kind === 'serial' && opts.real === true;
+  if (PARK && !real) return _makeTransportFor(true, kind, opts);             // reads nothing of the browser
   return _makeTransportFor(false, kind, {...opts, navigator: globalThis.navigator});    // the ONE read of the global
 }
 
 /**
  * TESTS ONLY: makeTransport with the park switch value given. It never reads the global `navigator`: with the park switch off it
- * needs `opts.navigator` (makeTransport passes the real one, only when PARK is off; a test passes a stub). No other
+ * needs `opts.navigator` (makeTransport passes the real one, only when PARK is off or opts.real is set; a test passes a stub). No other
  * file of web/ may name this function (webserial.test.mjs scans for it).
  */
 export async function _makeTransportFor(park, kind, opts = {}) {

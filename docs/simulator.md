@@ -29,7 +29,7 @@ compared with a physical controller. The places where its behaviour is reasoned 
 ## Homing
 
 The simulator starts in the `Alarm` state, as a controller with homing enabled does after power-up, so the first
-thing to do is home (key 2, or key 4).
+thing to do is home (key 2, or key 3 for home and set the zero).
 
 In the default mode `$H` takes a fixed time (`homeSeconds`, 1 s). In realistic mode homing is a sequence of real
 moves: Z first, then X and Y together, each as seek to the switch at `$25`, pull off by `$27` at `$25`, locate at

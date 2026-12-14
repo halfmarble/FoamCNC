@@ -604,8 +604,12 @@ export default async function (t) {
       near(lowY.rigAt, centre) && !lowY.rigFromZero && near(right.rigAt, centre) && !right.rigFromZero,
       `${lowY.rigAt} ${lowY.rigFromZero} ${right.rigAt} ${right.rigFromZero}`);
     const ser = mk('serial', [-378.25, -292.05]);
-    c('a serial machine\'s remembered place is kept as it is, seat outside the travel or not',
-      near(ser.rigAt, [-378.25, -292.05]) && ser.rigFromZero, `${ser.rigAt} ${ser.rigFromZero}`);
+    ser.attach(handLink());
+    const serF = ser.frame(0);
+    c('a serial machine\'s remembered place is not used on connect: rigAt is the centred place, rigFromZero false, ' +
+      'before and after attach and a frame',
+      near(ser.rigAt, centre) && !ser.rigFromZero && near(serF.rigAt, centre) && !serF.rigFromZero,
+      `${ser.rigAt} ${ser.rigFromZero} ${serF.rigAt}`);
   }
   {
     const h = handLink();

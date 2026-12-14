@@ -71,7 +71,7 @@ A 30 x 30 mm lug on the front-left corner piece sits outside the corner. In it i
 (for a 3.175 mm bit) at X-25 Y-25 from the datum corner. The bore runs straight for 2 mm above the spoilboard and
 then opens as a 45 degree cone to 11.4 mm diameter at the rail top. Four sight grooves point at the bore.
 
-The zero is set there, with the spindle off:
+The zero is set there, with the spindle off and the machine homed first (key 2): the zero steps are refused until it is homed.
 
 1. In the app's zero screen (key 1), lower the bit into the cone, jog until it slides into the bore, and press Enter.
    The app sends `G10 L20 P1 X-25 Y-25`, so the datum corner becomes X0 Y0 for every sheet.

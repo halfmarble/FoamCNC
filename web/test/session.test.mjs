@@ -9,7 +9,7 @@ import {setFixture} from '../fixture.js';
 import {sheetsFromNames} from '../dxf.js';
 import {SimGrbl} from '../sim.js';
 import {connect} from '../grbl.js';
-import {Session, spindleIn, SIM_Z0, ZERO_LIFT} from '../session.js';
+import {Session, spindleIn, SIM_Z0, ZERO_LIFT, NOT_HOMED_ZERO, NOT_ZEROED_HERE} from '../session.js';
 import {TRAVEL, checklist} from '../job.js';
 import {DEFAULTS} from '../cam.js';
 import {Twin, memoryStore} from '../twin.js';
@@ -89,7 +89,7 @@ export default async function (t) {
   // ---- 4k: the lift after Z0 reads a report sent after the G10 ----
   {
     const fake = (fresh, z) => {
-      const g = {mpos: [0, 0, -5.5], sent: [], state: 'Idle', clock: {now: () => 0},
+      const g = {homed: true, mpos: [0, 0, -5.5], sent: [], state: 'Idle', clock: {now: () => 0},
         command: async l => { g.sent.push(l); return ['ok', []]; },
         waitStopped: async () => { if (fresh) g.mpos = [0, 0, z]; return fresh; }, poll() {}, realtime() {}};
       const s = new Session({g, fx, src});
@@ -109,6 +109,25 @@ export default async function (t) {
     c('UI: Z0 at machine Z-9.5: not lifted, the message names the 10 mm guard',
       ZERO_LIFT === 10 && g.sent.join() === 'G10 L20 P1 Z0' && s.messages.at(-1).includes('within 10 mm of the top of travel'),
       `${g.sent.join()} ${s.messages.at(-1).slice(0, 60)}`);
+    c('UI: every message has a time stamp, HH:MM:SS, in the same order',
+      s.messageTimes.length === s.messages.length && s.messageTimes.every(t => /^\d{2}:\d{2}:\d{2}$/.test(t)),
+      `${s.messageTimes.length} times, ${s.messages.length} messages`);
+    ({g, s} = fake(true, -4.5));
+    g.state = 'Idle';
+    const idleUnlock = await s.dispatch('unlockHeader');
+    c('UI: header unlock from a zero screen while Idle sends nothing',
+      idleUnlock === false && g.sent.length === 0 && s.messages.at(-1).includes('nothing sent'), `${idleUnlock} ${g.sent.join()}`);
+    ({g, s} = fake(true, -4.5));
+    g.state = 'Idle';
+    s.mode = 'menu';
+    const menuIdle = await s.dispatch('unlockHeader');
+    c('UI: header unlock from the menu while Idle sends nothing',
+      menuIdle === false && g.sent.length === 0 && s.messages.at(-1).includes('nothing sent'), `${menuIdle} ${g.sent.join()}`);
+    ({g, s} = fake(true, -4.5));
+    g.state = 'Alarm';
+    const alarmUnlock = await s.dispatch('unlockHeader');
+    c('UI: unlock from a zero screen in Alarm sends $X and stays on the screen',
+      alarmUnlock === true && g.sent.join() === '$X' && s.mode === 'zero2' && s.alarmed === true, `${alarmUnlock} ${g.sent.join()} ${s.mode}`);
     ({g, s} = fake(true, -10.5));
     await s.dispatch('confirm');
     c('UI: Z0 at machine Z-10.5: lifted to Z10',
@@ -139,6 +158,89 @@ export default async function (t) {
     await s.dispatch('confirm');
     c('UI: Z0 with no fresh position from the machine: no lift, says so',
       g.sent.join() === 'G10 L20 P1 Z0' && s.mode === 'zero2' && s.messages.at(-1).includes('no fresh position'), g.sent.join());
+  }
+
+  // ---- zero before homing: refused at the zero screen and at each zero step ----
+  {
+    const m = await make();                       // not homed: nothing sent yet
+    await m.s.dispatch('zero');
+    c('zero screen opens before homing (jog stays open), no G10 sent, the say line names homing',
+      m.s.mode === 'zero1' && !m.log.some(l => l.startsWith('> G10')) && m.s.messages.some(x => x.includes('not homed')), m.s.mode);
+    const sent = [];
+    const g = {homed: false, mpos: [0, 0, -5.5], pending: [], state: 'Idle', clock: {now: () => 0},
+      command: async l => { sent.push(l); return ['ok', []]; },
+      waitStopped: async () => false, poll() {}, realtime() {}};
+    const s = new Session({g, fx, src});
+    s.mode = 'zero1'; s.xySet = true;
+    await s.dispatch('confirm');
+    await s.dispatch({type: 'zOnly'});
+    c('zero steps refused when not homed: no X/Y or Z0 sent, the mode stays zero1',
+      sent.length === 0 && s.mode === 'zero1' && s.messages.at(-1) === NOT_HOMED_ZERO, `${sent.join()} ${s.mode}`);
+    s.mode = 'zero2'; s.xySet = true;
+    await s.dispatch('confirm');
+    c('a zero step after an alarm dropped homed (zero2, not homed): no Z0 sent',
+      sent.length === 0 && s.mode === 'zero2', `${sent.join()} ${s.mode}`);
+    g.homed = true;
+    await s.dispatch('confirm');
+    c('the same step, once homed: Z0 is sent', sent.join() === 'G10 L20 P1 Z0', sent.join());
+  }
+
+  // ---- z0Here, driven through the zero steps: only a Z0 the controller accepts AND the lift completes counts ----
+  {
+    const zeroRun = (z0Answer, mz) => {
+      const sent = [];
+      const g = {homed: true, mpos: [0, 0, mz], pending: [], state: 'Idle', settings: {}, clock: {now: () => 0},
+        command: async l => { sent.push(l); return [l.startsWith('G10 L20 P1 Z0') ? z0Answer : 'ok', []]; },
+        waitStopped: async () => true, poll() {}, realtime() {}};
+      const s = new Session({g, fx, src, zeroFirst: true});
+      s.mode = 'zero1';
+      return {s, sent};
+    };
+    {
+      const {s} = zeroRun('ok', -20);
+      await s.dispatch('confirm');
+      const afterXY = s.z0Here;
+      await s.dispatch('confirm');
+      c('zero steps: X/Y alone leaves z0Here false; Z0 answered ok and lifted sets it true',
+        s.xySet === true && afterXY === false && s.z0Here === true && s.mode === 'menu', `${s.xySet} ${afterXY} ${s.z0Here} ${s.mode}`);
+    }
+    {
+      const {s} = zeroRun('error:9', -20);
+      await s.dispatch('confirm'); await s.dispatch('confirm');
+      c('zero steps: a Z0 the controller refuses (error) leaves z0Here false',
+        s.z0Here === false && s.xySet === true, `${s.z0Here} ${s.xySet}`);
+    }
+    {
+      const {s} = zeroRun('ok', -5);
+      await s.dispatch('confirm'); await s.dispatch('confirm');
+      c('zero steps: a Z0 ok but not lifted (near the top: not the spoilboard) leaves z0Here false',
+        s.z0Here === false && s.messages.some(x => x.includes('NOT lifted')), `${s.z0Here} ${s.messages.at(-1)}`);
+    }
+  }
+
+  // ---- a run on a real machine needs a zero set on this connection; the simulator is not asked ----
+  {
+    const m = await ready();
+    await toCheck(m, 'J');
+    const real = new Session({g: m.g, fx, src, zeroFirst: true});       // a real machine
+    real.planned = m.s.planned;
+    const refused = await real._preflight();
+    c('a real machine with no zero on this connection: the run is refused (_preflight false) with the zero message',
+      refused === false && real.messages.some(x => x.includes(NOT_ZEROED_HERE)), `${refused} ${real.messages.at(-1)}`);
+    const before = real.messages.length;
+    real.xySet = true;                                  // X/Y alone is not a zero: Z0 is also needed
+    const xyOnly = await real._preflight();
+    c('a real machine after X/Y only (no Z0 on this connection): still refused',
+      xyOnly === false && real.messages.slice(before).some(x => x.includes(NOT_ZEROED_HERE)), `${xyOnly}`);
+    const after = real.messages.length;
+    real.z0Here = true;
+    await real._preflight();
+    c('the same session after X/Y and Z0 on this connection: no zero message',
+      !real.messages.slice(after).some(x => x.includes(NOT_ZEROED_HERE)), real.messages.slice(after).join(' | '));
+    const sb = m.s.messages.length;
+    await m.s._preflight();
+    c('the simulator is not asked for a zero on this connection',
+      !m.s.messages.slice(sb).some(x => x.includes(NOT_ZEROED_HERE)), m.s.messages.slice(sb).join(' | '));
   }
 
   // ---- the guided session ----

@@ -4,8 +4,8 @@ A browser CAM planner, GRBL sender and 3D simulator for cutting pocketed foam sh
 3D-printable clamping fixture that holds each sheet in the same place.
 
 **Try it in your browser: <https://halfmarble.github.io/FoamCNC/web/>** (the simulator; use Chrome or Edge). Press
-**4** to home and set the zero, **E** to plan sheet E, then **R** and answer the checklist with **Y**. At the default
-sim speed of 1x the cut takes minutes, as on a real machine; pick 20x or 50x in the sim speed list at the top right.
+**3** to home and set the zero, **E** to plan sheet E, then **R** and answer the checklist with **Y**. At the default
+sim speed of 1x the cut takes minutes, as on a real machine; pick 20x or 50x in the sim speed list in the header.
 Some sheets plan only with a longer bit stick-out, set under Settings; the page says which.
 
 ![A tour of the app in the simulator: the sheet list while it homes, the plan for sheet E, the pre-run checklist, then the 3D run of the sheet's seven pockets at 50x to the done message](docs/images/demo.gif)
@@ -17,10 +17,11 @@ and two vendored libraries.
 
 ## Simulator only
 
-`web/config.js` sets `PARK = true`. While it is true the app builds only the simulated controller (`web/sim.js`) and
-never reads or touches Web Serial: no port is requested, listed or opened. **Nothing in this repository has driven a
-real machine.** The sender code for a real controller exists and is covered by tests against stubs, but it has not
-been run on hardware. Read [docs/safety.md](docs/safety.md) before setting `PARK` to `false`.
+`web/config.js` sets `PARK = true`. While it is true the hosted app builds only the simulated controller (`web/sim.js`) and
+never reads or touches Web Serial: no port is requested, listed or opened. The sender for a real GRBL controller is in the
+same code and is covered by tests against stubs. It reaches a real machine only from a working copy that adds `web/local.js`
+(see [docs/safety.md](docs/safety.md)), which shows a "Connect CNC (over USB)" button in the header. Read that file before connecting.
+The real-controller path has been run on a machine by the maintainers; the simulator is the default.
 
 ## Run it locally
 
@@ -39,9 +40,9 @@ changed module is never run beside an old cached one.
 
 ## A 60-second tour
 
-1. Open the page. It connects to the simulator by itself; the header reads `SIMULATOR (the CNC is parked)`. If the link
+1. Open the page. It connects to the simulator by itself; the header reads `SIMULATOR`. If the link
    is lost, the Connect button comes back.
-2. Press **4**. The simulator homes, places the fixture and sets both zeros, as you would by hand with keys 2 and 1
+2. Press **3**. The simulator homes, places the fixture and sets both zeros, as you would by hand with keys 2 and 1
    (the button is offered only on the simulator).
 3. Pick a sheet with its letter key, for example **E** (6.35 mm, 7 pockets). The plan screen lists the passes, tabs,
    clamp stops and the time estimate. (Sheets J and K are refused at the default bit stick-out of 20 mm because the
@@ -61,10 +62,10 @@ keys typed into a number field are not taken as commands, and a held key repeats
 
 | Screen | Key | Action |
 |---|---|---|
-| Menu | 1 | set the zero (two guided steps) |
+| Menu | 1 | set the zero (two guided steps; home first, key 2: the steps are refused until then) |
 | Menu | 2 | home (`$H`); asks first |
-| Menu | 3 | unlock (`$X`), for jogging only |
-| Menu | 4 | simulator only: home and set the zero |
+| Menu | 3 | simulator only: home and set the zero |
+| Any screen | u | unlock (`$X`), in Alarm only: jogging needs it (the header's Clear (unlock) button does the same) |
 | Menu | B to K | pick that sheet (A and B have no pockets and need no CNC) |
 | Menu | A, Esc | abort |
 | Home question | Y / N | home now / cancel |

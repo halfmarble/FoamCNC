@@ -94,7 +94,7 @@ export default async function (t) {
     } finally { rmSync(tmp, {recursive: true, force: true}); }
   }
   {
-    // the caller cannot open the gate: makeTransport reads only config.js PARK
+    // the caller cannot open the gate: without opts.real, makeTransport reads only config.js PARK
     const seen = [];
     const o = await withGlobalNavigator(stubNavigator(seen), async () => {
       const x = await makeTransport('serial', {park: false});
@@ -103,6 +103,18 @@ export default async function (t) {
     });
     c('makeTransport("serial", {park:false}) with PARK set still returns the simulator and sees 0 accesses (also with an injected navigator)',
       o.every(x => x.kind === 'sim' && x.parked === true) && seen.length === 0, seen.join('; '));
+  }
+  {
+    // PARK set, but the page asks for the real controller (the local toggle): the global navigator is used, the CH340
+    // filter applies, and kind 'sim' with real still never reads the browser
+    const port = fakePort(); let asked = null, simReads = 0;
+    const nav = {serial: {requestPort: async o => { asked = o; return port; }}};
+    const r = await withGlobalNavigator(nav, () => makeTransport('serial', {real: true}));
+    c('PARK set, real: makeTransport("serial", {real:true}) reaches navigator.serial with the CH340 filter, port at 115200',
+      r.kind === 'serial' && r.parked === false && port.opened?.baudRate === 115200 && JSON.stringify(asked) === JSON.stringify({filters: [{usbVendorId: 0x1A86, usbProductId: 0x7523}]}),
+      `${r.kind} ${JSON.stringify(asked)}`);
+    const s = await withGlobalNavigator({get serial() { simReads++; return undefined; }}, () => makeTransport('sim', {real: true}));
+    c('PARK set, real with kind sim: still the simulator and no navigator read', s.kind === 'sim' && s.parked === true && simReads === 0, `reads ${simReads}`);
   }
   {
     // PARK off, injected navigator: requestPort is called with the CH340 filter only, and the port is opened at 115200
