@@ -28,6 +28,7 @@ The real-controller path has been run on a machine by the maintainers; the simul
 ```sh
 web/serve.sh            # then open http://localhost:8765/web/ in Chrome
 web/serve.sh 9000       # another port
+web/serve-cnc.sh        # for a real controller: checks web/local.js, serves, opens Chrome (macOS)
 ```
 
 It needs `python3`. Use Chrome or Edge: Web Serial exists only in those, and the page uses ES modules and an import

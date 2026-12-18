@@ -14,7 +14,7 @@ real controller:
   was granted earlier cannot be reached either.
 
 The real controller is reached only from a working copy that has `web/local.js` (gitignored; it exports
-`REAL_CNC_TOGGLE = true`). Then the header shows a "Connect CNC (over USB)" button. The page stays on the simulator
+`REAL_CNC_TOGGLE = true`; `web/serve-cnc.sh` checks for it, serves the app and, on macOS, opens it in Chrome). Then the header shows a "Connect CNC (over USB)" button. The page stays on the simulator
 until that button is pressed and its confirmation accepted. "Disconnect CNC" reloads the page, and is refused while a job, the spindle test, a moving machine or a command still running (homing included) holds the link; the page says why. The bundle script leaves that
 file out, and aborts if it finds it. The page asks the browser for a serial port and offers only
 devices with the USB vendor and product IDs of a CH340 USB-serial bridge (1A86:7523), common on GRBL boards; for
