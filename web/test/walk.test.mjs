@@ -1,5 +1,5 @@
 // walk.js and the f3 / number-format part of gcode.js, by hand.
-import {walk, summary} from '../walk.js';
+import {walk, summary, describe} from '../walk.js';
 import {f3, fixed, fmtG} from '../gcode.js';
 
 const near = (a, b, tol = 1e-9) => Math.abs(a - b) <= tol;
@@ -25,6 +25,14 @@ export default async function (t) {
     near(W[6].t, Math.hypot(30, 40, 0) / 1200 * 60) && W[9].pos[0] === 0 && W[9].pos[1] === 80);
   t.check('walk: a start Z of null reads as 0 and a G54 line moves nothing',
     [...walk(['G54 X1'])][0].pos.join() === '0,0,0' && [...walk(['G0 Z5'], [1, 2, 3])][0].pos.join() === '1,2,5');
+  const dplan = (T, shoes) => ({letter: 'J', layer: 10, T, st: {shoes}, pockets: [], absent: []});
+  const deps = {passDepths: () => [-1], clamps: [['front', 15], ['back', 15]]};
+  const clampLine = (T, shoes) => describe(dplan(T, shoes), prog, deps).find((l, i, a) => a[i - 1] === '# Clamps: 2');
+  t.check('describe: the clamps line names the shoe hardware with shoes on a 1/4 in sheet, else as before',
+    clampLine(6.35, true) === 'The 1/2 in (M5x18, each wearing its slip-on shoe) ones: front@15, back@15' &&
+    clampLine(6.35, false) === 'The 1/4 in (M5x12) ones: front@15, back@15' &&
+    clampLine(12.7, true) === 'The 1/2 in (M5x18) ones: front@15, back@15' &&
+    clampLine(12.7, false) === clampLine(12.7, true), {detail: clampLine(6.35, true)});
   const S = summary(null, prog);
   t.check('summary: lines, stops, extent', S.lines === 10 && S.stops.length === 1 &&
     S.extent[0][1] === 60 && S.extent[2][0] === -1 && S.extent[2][1] === 30 && S.extent[1][0] === 0);

@@ -209,7 +209,9 @@ export default async function (t) {
     const w = r.rt(0x18);
     c('0x18 leaves the lock-out: banner, Alarm, no ALARM line', /Grbl 1\.1h/.test(w) && !/ALARM/.test(w) && r.stateOf(r.status()) === 'Alarm', w);
     c('after the reset $H is heard again and homes', (r.send('$H', 1.2), r.stateOf(r.status()) === 'Idle'));
-    const q = rig(); q.home(); q.sim.hardLimit(); q.take(); q.send('$X'); q.send('$I');
+    const e = rig(); e.home(); e.sim.hardLimit(); e.take(); e.sim.advance(0.4);
+    c('a reset within 0.5 s of ALARM:1 is dropped, one after it is heard', e.rt(0x18) === '' && e.sim.locked && (e.sim.advance(0.2), /Grbl 1\.1h/.test(e.rt(0x18))) && !e.sim.locked);
+    const q = rig(); q.home(); q.sim.hardLimit(); q.take(); q.send('$X'); q.send('$I'); q.sim.advance(0.6);
     c('lines sent during the lock-out are dropped, not queued for after the reset', (q.rt(0x18), !/ok/.test(q.take()) && q.sim.rx === ''));
     // ALARM:2 is a critical event too
     const s2 = rig(); s2.home(); s2.send('G10L20P1X0Y0Z0'); s2.take();
@@ -217,6 +219,7 @@ export default async function (t) {
     c('ALARM:2 locks out: no answer to ?, to $X, to G-code', /ALARM:2\r\n\[MSG:Reset to continue\]/.test(so) && s2.rt(0x3F) === '' && s2.send('$X') === '' && s2.send('G0X1') === '' && s2.sim.state === 'Alarm');
     const s2n = s2.sim.log.length; s2.send('$H', 2);
     c('ALARM:2 lock-out: nothing executed, $H does not home', s2.sim.log.length === s2n && s2.sim.state === 'Alarm' && s2.sim.homingUntil === null);
+    s2.sim.advance(0.6);
     const s2r = s2.rt(0x18);
     c('ALARM:2 lock-out ends at 0x18: banner, Alarm, answers ? and $X again', /Grbl 1\.1h/.test(s2r) && s2.stateOf(s2.status()) === 'Alarm' && /ok/.test(s2.send('$X')));
 
@@ -390,6 +393,31 @@ export default async function (t) {
     c('realistic WCO: in the first report after a reset', has(2) === '10');
     has(3); w.sim.injectBanner(); w.take();
     c('realistic WCO: in the first report after an injected banner', has(2) === '10');
+  }
+
+  // ---- opts.realistic: a feed hold slows down first ----
+  {
+    const cut = (line = 'G1X100F1200') => { const r = rig({realistic: true}); r.send('$H', 40); r.send('M3S9000'); r.send('G91'); r.send(line, 0.5); r.take(); return r; };
+    const st = r => r.stateOf(r.status()), x = r => r.sim.mpos[0];
+    const r = cut(), x0 = x(r);
+    r.rt(0x21);
+    const first = st(r); r.sim.advance(1); const x1 = x(r), slowing = st(r);      // 20 mm/s at 10 mm/s2: 2 s, 20 mm
+    r.rt(0x7E); const dropped = st(r); r.rt(0x21);                                 // a second ! starts nothing anew
+    r.sim.advance(1.05); const x2 = x(r), stood = st(r); r.sim.advance(1);
+    c('realistic hold: Hold:1 for speed / $120 seconds, the path of an even slowing down, then Hold:0 and no motion',
+      [first, slowing, stood].join() === 'Hold:1,Hold:1,Hold:0' && Math.abs(x1 - x0 - 15) < 0.1 && Math.abs(x2 - x0 - 20) < 0.1 && x(r) === x2, `${first} ${slowing} ${stood} ${x1 - x0} ${x2 - x0}`);
+    c('realistic hold: ~ in Hold:1 is dropped, in Hold:0 it runs on', dropped === 'Hold:1' && (r.rt(0x7E), st(r)) === 'Run' && (r.sim.advance(0.5), Math.abs(x(r) - x2 - 10) < 0.1), `${dropped} ${x(r) - x2}`);
+    const a = cut(); a.rt(0x21); a.sim.advance(0.5); const early = a.rt(0x18);
+    const b = cut(); b.rt(0x21); b.sim.advance(2.1); const late = b.rt(0x18);
+    c('realistic hold: a reset in Hold:1 raises ALARM:3, in Hold:0 not', /ALARM:3/.test(early) && a.sim.state === 'Alarm' && !/ALARM/.test(late) && b.sim.state === 'Idle', `${early} ${late}`);
+    const g = cut('G1X60Y60F1697.056'); g.rt(0x21); g.sim.advance(1.95); const near = st(g); g.sim.advance(0.1);     // 20 mm/s on each axis
+    c('realistic hold: on a diagonal each axis brakes at its own $12x', near === 'Hold:1' && st(g) === 'Hold:0', `${near} ${st(g)}`);
+    const e = cut('G1X12F1200'); e.rt(0x21); e.sim.advance(0.5);
+    c('realistic hold: a program that ends while slowing down stands in Hold:0; ~ gives Idle', st(e) === 'Hold:0' && (e.rt(0x7E), st(e)) === 'Idle', st(e));
+    const d = cut('G4P5'); d.rt(0x21); const dw = st(d); d.rt(0x7E);
+    c('realistic hold: in a dwell or in Idle it is Hold:0 at once', dw === 'Hold:0' && st(d) === 'Run' && (d.sim.advance(6), d.rt(0x21), st(d)) === 'Hold:0', dw);
+    const p = rig(); p.home(); p.send('G91'); p.send('G1X100F1200'); p.rt(0x21);
+    c('realistic off: a hold stands at once', p.stateOf(p.status()) === 'Hold:0');
   }
 
   // ---- opts.realistic: Ov beside WCO, the accessory letter ----

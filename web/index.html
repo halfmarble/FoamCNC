@@ -20,7 +20,7 @@
   <span id="state" data-kind="bad">?</span>
   <button id="stop" data-a="abort" title="feed hold, then reset. Not an e-stop.">STOP</button>
   <button id="realBtn" hidden>Connect CNC (over USB)</button>
-  <button id="unlockTop" data-a="unlockHeader" title="$X: unlocks an Alarm so jogging works. Only in Alarm." disabled>Clear (unlock)</button>
+  <button id="unlockTop" data-a="unlockHeader" title="$X: unlocks an Alarm so jogging works (after a limit alarm, a reset first). Only in Alarm." disabled>Clear (unlock)</button>
   <label id="speedBox" hidden>sim speed <select id="speed"></select></label>
   <span id="readout"></span>
   <span class="grow"></span>
@@ -43,6 +43,10 @@
         <button data-a="home">2: home ($H)</button>
       </div>
       <button id="simSetup" data-a="simSetup" class="primary" hidden>3: home and set the zero</button>
+      <div class="row">
+        <button data-a="toBack">4: park at the back</button>
+        <button data-a="toZero">5: back to the zero corner</button>
+      </div>
       <p>Pick a sheet (C-K):</p>
       <div id="sheets" class="list"></div>
     </section>
@@ -50,6 +54,7 @@
     <section data-screen="home" hidden>
       <h2>Home the machine?</h2>
       <p>The head moves as soon as you confirm. Check that nothing is in its way and that your hands are clear.</p>
+      <p>It lifts to the top, then goes straight across the fixture. If the bit's tip at the top is not higher than everything there (clamps, their bolts, the cams), take off what it could meet first.</p>
       <div class="row">
         <button data-a="homeYes">Y: home now ($H)</button>
         <button data-a="no">N: cancel</button>
@@ -77,40 +82,62 @@
     </section>
 
     <section data-screen="plan" hidden>
-      <pre id="planText"></pre>
-      <div class="row">
-        <button data-a="run" class="primary">R: checks and run</button>
-        <button data-a="back">Esc: back</button>
+      <div class="pinned">
+        <div class="row">
+          <button data-a="run" class="primary">R: checks and run</button>
+          <button data-a="outline">D: dry run (spindle off, in the air)</button>
+          <button data-a="back">Esc: back</button>
+        </div>
+        <div class="row">
+          <button data-a="toBack">4: park at the back</button>
+          <button data-a="toZero">5: back to the zero corner</button>
+        </div>
       </div>
+      <div id="planText" class="laid"></div>
     </section>
 
-    <section data-screen="check" hidden>
+    <!-- the checklist: one question at a time, in a window that leaves the header's STOP and the view usable (not modal) -->
+    <dialog id="checkDialog" data-screen="check" hidden>
       <h2 id="checkTitle"></h2>
-      <pre id="checkText"></pre>
+      <p id="checkNote" hidden>The other checks were confirmed before this page's first run.</p>
+      <div id="checkText" class="laid"></div>
+      <p id="checkSaid" class="said"></p>
       <div class="row">
         <button data-a="yes" class="primary">Y: yes</button>
         <button data-a="no">N: stop</button>
         <button id="spindleTest" data-a="spindleTest">P: spindle test</button>
       </div>
-    </section>
+    </dialog>
+
+    <!-- a clamp stop (swing out, or back and tighten): the same kind of window, asking before C continues -->
+    <dialog id="stopDialog" data-screen="run" hidden>
+      <h2 id="stopTitle"></h2>
+      <div id="stopText" class="laid"></div>
+      <div class="row">
+        <button data-a="continue" class="primary">C: done, continue</button>
+        <button data-a="abort">A: abort</button>
+      </div>
+    </dialog>
 
     <section data-screen="run" hidden>
       <progress id="progress" max="1" value="0"></progress>
       <p class="warn">Closing or reloading this tab during a run may leave the spindle on: use the e-stop.</p>
-      <pre id="runText"></pre>
-      <div class="row">
-        <button data-a="pause">Space: pause / resume</button>
-        <button data-a="continue" class="primary">C: continue</button>
-        <button data-a="abort">A: abort</button>
-      </div>
-      <div class="row">feed
-        <button data-a="feedMinus">- 10%</button>
-        <button data-a="feed100">0: 100%</button>
-        <button data-a="feedPlus">+ 10%</button>
-      </div>
-      <div class="row">
-        <button data-a="lift">L: lift Z</button>
-        <button data-a="back">Esc: back</button>
+      <div id="runText" class="laid"></div>
+      <div class="pinned">
+        <div class="row">
+          <button data-a="pause">Space: pause / resume</button>
+          <button data-a="continue" class="primary">C: continue</button>
+          <button data-a="abort">A: abort</button>
+        </div>
+        <div class="row">feed
+          <button data-a="feedMinus">- 10%</button>
+          <button data-a="feed100">0: 100%</button>
+          <button data-a="feedPlus">+ 10%</button>
+        </div>
+        <div class="row">
+          <button data-a="lift">L: lift Z</button>
+          <button data-a="back">Esc: back</button>
+        </div>
       </div>
     </section>
 
@@ -123,6 +150,7 @@
       <pre id="twinInfo"></pre>
       <button id="rigMoved" hidden>the rig moved: use this zero</button>
     </div>
+    <div id="sheetNow" class="none"><strong id="sheetName">No sheet loaded</strong><span id="sheetNote"></span></div>
     <div id="views">view <button data-view="photo">photo</button> <button data-view="top">top</button> <button data-view="follow">follow the bit</button></div>
   </div>
 
@@ -131,9 +159,7 @@
     <label><span>show the machine</span><input id="show3d" type="checkbox" checked></label>
     <label><span>show the toolpath</span><input id="path" type="checkbox" checked></label>
     <label><span>show what will be cut</span><input id="ghost" type="checkbox" checked></label>
-    <label><span>show the clearance volumes</span><input id="clearance" type="checkbox"></label>
     <label><span>show the machine's travel</span><input id="travel" type="checkbox"></label>
-    <button id="newBlank">new blank (clear the cuts)</button>
     <h3>Plan</h3>
     <div id="settings"></div>
     <h3>Clamps NOT fitted</h3>

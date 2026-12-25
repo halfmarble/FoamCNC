@@ -24,6 +24,7 @@ three.js) are plain JavaScript with no DOM, so the tests run them under node.
 - `fixture.js`: the fixture's geometry from `fixture.json`: rail points, clamp bars, bolt heads, cam sweeps, the
   heights of each above Z0, and which way a clamp can be swung aside.
 - `cam.js`: the planner (see [planner.md](planner.md)): `DEFAULTS`, `planSheet`, pass depths, tabs, clamp conflicts.
+- `route.js`: the ways round the clamps and cams, at the top of the travel.
 - `gcode.js`: number formatting and `gcode(plan)`, the program for one sheet.
 - `walk.js`: walks a program into positions and times, and writes the plan screen's description.
 - `heightmap.js`: a 2.5D model of the blank's height, cut by a walked program.
@@ -41,7 +42,7 @@ three.js) are plain JavaScript with no DOM, so the tests run them under node.
 - `twin.js`: the twin, what the view draws, built from what the link reports and what the app does. It never writes
   to the link. It tracks the head, zeros, the fixture's clamp poses, the blank's cuts and warnings.
 - `viewmodel.js`: what the view shows, without three.js: the program cursor that cuts the height map, fixture solids,
-  toolpath by pass, stop points, the travel box.
+  toolpath by pass, the red route (a tube over the foam, a band on it), how much of both the bit has run, stop points, the travel box.
 - `machine.js`: the machine as a list of simple, approximate solids.
 - `rig.js`: which mesh in `web/rig/` goes where, from `fixture.json`.
 - `view3d.js`: the three.js scene. `machine3d.js` turns `machine.js`'s solids into three.js objects.

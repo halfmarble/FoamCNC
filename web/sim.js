@@ -18,7 +18,7 @@
 // / 20 busy reports), so a report may carry no Ov:; `injectBanner()` (a reset the app did not send); `hardLimit()`
 // (ALARM:1); `failHoming(code)` (ALARM:8 or 9); `setSilent(on)` (the link stops answering); `opts.ignore9E`;
 // `$N=value` settings.
-// A reset in Hold or M0 raises no ALARM:3 (position is kept: the abort path), a reset during homing ends the homing instead of letting it finish later, and a sleeping controller
+// A reset in Hold:0 or M0 raises no ALARM:3 (position is kept: the abort path), a reset during homing ends the homing instead of letting it finish later, and a sleeping controller
 // ignores every line, `$` ones too.
 // Three behaviours below follow the GRBL 1.1h docs and source, not a measurement on a controller:
 //  1. ALARM:1 (hard limit) and ALARM:2 (soft limit) are critical events (protocol.c): GRBL prints
@@ -31,9 +31,13 @@
 //     sent meanwhile sit in the RX buffer, unparsed (no ok), until `~` returns to Idle and they run.
 //
 // `opts.realistic` (default off: everything above is unchanged) behaves more like one real controller. Its
-// settings are the ones read from it ($110-$112 2000/2000/1200, $24 25, $25 1000, $27 1); acceleration is not
-// modelled, nor is the $26 switch debounce delay, and `homeSeconds` is not used.
+// settings are the ones read from it ($110-$112 2000/2000/1200, $24 25, $25 1000, $27 1), but for $120-$122, which are
+// GRBL's defaults (10 mm/s2). Acceleration is modelled in a feed hold only, the $26 switch debounce delay not at all, and
+// `homeSeconds` is not used.
 //  - Motion: no axis exceeds its $110-$112 rate, and a rapid runs at the fastest rate that allows.
+//  - A `!` in a move slows it down along the path at $120-$122 and reports Hold:1 until it stands, then Hold:0. Until then `~`
+//    is dropped, as GRBL 1.1h does (protocol.c), and a reset raises ALARM:3. From the source, not measured. (GRBL carries out
+//    a 0x9E sent in Hold:1 once the head stands; here it acts at once.)
 //  - Homing moves: Z, then X and Y together, each: seek to the switch at $25, pull off $27 at $25, locate at $24,
 //    pull off again. Switches: X and Y at their min ends (-$130, -$131), Z at the top (0). It starts from `mpos`,
 //    which the simulator takes as where the head really is (at power-up too).
@@ -72,11 +76,12 @@ export class SimGrbl {
     this.silent = false;
     this.settings = {20: '1', 21: '1', 22: '1', 30: '10000', 110: '2000.000', 111: '2000.000', 112: '1200.000',
       130: '400.000', 131: '380.000', 132: '55.000'};
-    if (this.realistic) Object.assign(this.settings, {24: '25.000', 25: '1000.000', 27: '1.000'});
+    if (this.realistic) Object.assign(this.settings, {24: '25.000', 25: '1000.000', 27: '1.000', 120: '10.000', 121: '10.000', 122: '10.000'});
     this.mpos = [0, 0, 0];
     this.wco = [0, 0, 0];
     this.state = 'Alarm';
     this.held = false;
+    this.slowing = null;                            // realistic, after `!` in a move: {left, total} seconds until it stands
     this.m0 = false;
     this.spindleStopped = false;                    // 0x9E stop override active
     this.queue = [];                                // ('move', target, mm/min, rapid) | ('dwell', s)
@@ -90,6 +95,7 @@ export class SimGrbl {
     this.statusAsked = false;                       // a `?` came while homing
     this.homeFail = null;                           // failHoming(): the alarm code the next $H ends with
     this.wcoSent = null; this.wcoCounter = 0;       // realistic WCO schedule
+    this.deafUntil = 0;                             // for 0.5 s after a critical alarm the reset is dropped too
     this.locked = false;                            // critical alarm (ALARM:1): only ? and 0x18 are heard
     this.ovCounter = 0; this.ovForce = true; this.lastAccessory = false;
     this.clock = {now: () => this.t, sleep: s => { this.advance(s); return Promise.resolve(); }};
@@ -105,18 +111,21 @@ export class SimGrbl {
   write(data) {
     const bytes = typeof data === 'string' ? enc.encode(data) : data;
     for (const b of bytes) {
-      if (this.locked && b !== 0x18) continue;                  // critical alarm: only the reset is heard (not checked)
+      if (this.locked && (b !== 0x18 || this.t < this.deafUntil)) continue;                  // critical alarm: only the reset is heard (not checked)
       if (b === 0x3F) {                                                          // ?
         if (this.homePlan) this.statusAsked = true;                 // answered once, when the cycle ends
         else this._say(this._status() + '\r\n');
       }
       else if (b === 0x21) {                                                     // !
         if (this.state === 'Jog') { this._flushMotion(); this.state = 'Idle'; }
-        else if (this.state === 'Run' || this.state === 'Idle') this.held = true;   // Idle -> Hold:0 (not checked)
+        else if ((this.state === 'Run' || this.state === 'Idle') && !this.held) {   // Idle -> Hold:0 (not checked)
+          this.held = true;
+          if (this.realistic && !this.m0) this.slowing = this._slowDown();
+        }
         // Alarm, Home, Sleep: ignored
       } else if (b === 0x7E) {                                                   // ~
         if (this.m0) this._say('ok\r\n');           // GRBL answers M0 only once the pause is resumed
-        if (this.held || this.m0) { this.held = this.m0 = false; this.spindleStopped = false; }
+        if ((this.held || this.m0) && !this.slowing) { this.held = this.m0 = false; this.spindleStopped = false; }
       } else if (b === 0x18) this._reset();
       else if (b === 0x85) { if (this.state === 'Jog') { this._flushMotion(); this.state = 'Idle'; } }
       else if (b === 0x90) { this.ovr = 100; this.ovForce = true; }
@@ -155,7 +164,7 @@ export class SimGrbl {
   injectBanner() { this._reset(true); this._flushOut(); }                   // a reset the app did not send (power blip, e-stop)
   hardLimit() {                                                         // ALARM:1
     this._flushMotion(); this.held = this.m0 = false; this.spindle = 0; this.state = 'Alarm';
-    this._endHoming(); this.rx = ''; this.locked = true;   // lock-out until reset (not checked)
+    this._endHoming(); this.rx = ''; this.locked = true; this.deafUntil = this.t + 0.5;   // lock-out until reset (not checked)
     this._say('ALARM:1\r\n[MSG:Reset to continue]\r\n'); this._flushOut();
   }
 
@@ -175,7 +184,7 @@ export class SimGrbl {
 
   _reset(powerUp = false) {
     const homing = this.state === 'Home';
-    const moving = ['Run', 'Jog'].includes(this.state) && !this.held && !this.m0;
+    const moving = ['Run', 'Jog'].includes(this.state) && (!this.held || this.slowing !== null) && !this.m0;
     this._flushMotion(); this.rx = ''; this.locked = false;
     this.held = this.m0 = false; this.spindle = 0; this.spindleStopped = false; this._endHoming();
     this.wcoSent = null;
@@ -189,7 +198,7 @@ export class SimGrbl {
 
   _status() {
     let st = this.state;
-    if (this._inHold()) st = 'Hold:0';
+    if (this._inHold()) st = this.slowing ? 'Hold:1' : 'Hold:0';
     const acc = this.accessory;
     let wco = `|WCO:${fmt(this.wco)}`;
     if (this.realistic) {
@@ -210,7 +219,7 @@ export class SimGrbl {
       `|FS:${this.cur ? this.feed.toFixed(0) : 0},${acc ? this.spindle : 0}${wco}${ov}>`;
   }
 
-  _flushMotion() { this.queue = []; this.cur = null; }
+  _flushMotion() { this.queue = []; this.cur = null; this.slowing = null; }
   _busy() { return this.queue.length > 0 || this.cur !== null; }
 
   _parseLines() {
@@ -346,7 +355,7 @@ export class SimGrbl {
       });
       if (this.softLimits && !this._limitsOk(tgt)) {
         this._flushMotion(); this.state = 'Alarm'; this.spindle = 0;
-        this.rx = ''; this.locked = true;                   // critical event: locked until reset (not checked)
+        this.rx = ''; this.locked = true; this.deafUntil = this.t + 0.5;   // critical event: locked until reset (not checked)
         return 'ALARM:2\r\n[MSG:Reset to continue]';
       }
       this.queue.push(['move', tgt, motion === 0 ? 2000 : this.feed, motion === 0]);
@@ -403,6 +412,27 @@ export class SimGrbl {
     this._say('ok\r\n');
   }
 
+  // The move under way: mm left and mm/s.
+  _speed() {
+    const [, tgt, f, rapid] = this.cur;
+    const d = Math.hypot(...tgt.map((a, k) => a - this.mpos[k]));
+    let mmMin = rapid ? f : f * this.ovr / 100;
+    if (this.realistic) {
+      const cap = Math.min(...this.maxRate.map((max, k) => max * d / Math.abs(tgt[k] - this.mpos[k]) || Infinity));
+      mmMin = rapid ? cap : Math.min(mmMin, cap);
+    }
+    return {d, rate: mmMin / 60};
+  }
+
+  // The time the move under way needs to stand, at the hardest braking no axis of it exceeds; null with nothing to slow down.
+  _slowDown() {
+    if (this.cur?.[0] !== 'move') return null;
+    const {d, rate} = this._speed();
+    const brake = Math.min(...[120, 121, 122].map((n, k) => parseFloat(this.settings[n]) * d / Math.abs(this.cur[1][k] - this.mpos[k]) || Infinity));
+    const total = rate / brake;
+    return total > 0 ? {left: total, total} : null;
+  }
+
   _move(dt) {
     if (this.homePlan) { this._home(dt); return; }
     if (this.homingUntil !== null) {
@@ -415,30 +445,30 @@ export class SimGrbl {
       }
       return;
     }
-    if (this.held || this.m0) return;
+    if (this.slowing) {                              // the speed falls evenly to 0: this step's share of the full speed
+      const s = this.slowing, use = Math.min(dt, s.left);
+      dt = use * (s.left - use / 2) / s.total;
+      s.left -= use;
+      if (s.left <= 1e-9) this.slowing = null;
+    } else if (this.held || this.m0) return;
     while (dt > 1e-12) {
       if (this.cur === null) {
         if (!this.queue.length) {
           if (this.state === 'Run' || this.state === 'Jog') this.state = 'Idle';
+          this.slowing = null;                       // the program ended while it slowed down
           return;
         }
         this.cur = this.queue.shift().slice();
         if (this.state !== 'Jog') this.state = 'Run';
       }
       if (this.cur[0] === 'dwell') {
+        if (this.held) { this.slowing = null; return; }          // it stands already
         const use = Math.min(dt, this.cur[1]);
         this.cur[1] -= use; dt -= use;
         if (this.cur[1] <= 1e-9) this.cur = null;
         continue;
       }
-      const tgt = this.cur[1], f = this.cur[2], rapid = this.cur[3];
-      const d = Math.hypot(...tgt.map((a, k) => a - this.mpos[k]));
-      let mmMin = rapid ? f : f * this.ovr / 100;
-      if (this.realistic) {
-        const cap = Math.min(...this.maxRate.map((max, k) => max * d / Math.abs(tgt[k] - this.mpos[k]) || Infinity));
-        mmMin = rapid ? cap : Math.min(mmMin, cap);
-      }
-      const rate = mmMin / 60;                                                    // mm/s
+      const tgt = this.cur[1], {d, rate} = this._speed();
       const step = rate * dt;
       if (step >= d) { this.mpos = tgt.slice(); dt -= rate ? d / rate : dt; this.cur = null; }
       else { this.mpos = this.mpos.map((m, k) => m + (tgt[k] - m) * step / d); dt = 0; }

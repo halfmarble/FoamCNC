@@ -1,5 +1,6 @@
 {
  "BACK": 7.0,
+ "BALL_PROUD": 1.6,
  "BAR_T": 6.0,
  "BLANK_X": 354.0,
  "BLANK_Y": 201.6,
@@ -70,7 +71,44 @@
  "PY": 204.1,
  "RH": 6.0,
  "RW": 15.0,
+ "SHOE_CAP": 1.6,
+ "SHOE_CLR": 0.25,
+ "SHOE_PAD": 6.35,
+ "SHOE_TOP": 1.1,
+ "SHOE_WALL": 1.1,
  "SQUEEZE": 0.6,
+ "TIP_BAR_Z": 15.1,
+ "TIP_FENCE_BOLT": 18,
+ "TIP_GRIP_AT": 5.65,
+ "TIP_GRIP_BOLTS": [
+  18,
+  10
+ ],
+ "TIP_GRIP_SEAT": [
+  22.15,
+  23.6
+ ],
+ "TIP_GRIP_TOP": [
+  27.7,
+  29.5
+ ],
+ "TIP_LEAN": {
+  "back": 3.108,
+  "front": 3.108,
+  "left": 8.734,
+  "right": 8.734
+ },
+ "TIP_LEN": {
+  "back": 100.0,
+  "front": 100.0,
+  "left": 40.0,
+  "right": 40.0
+ },
+ "TIP_PAST": [
+  0.85,
+  0.0
+ ],
+ "TIP_TOE": 12.0,
  "TOE": 11.0,
  "ZF_AT": -25.0,
  "ZF_FLOOR": 2.0,
@@ -80,5 +118,5 @@
   -7.0
  ],
  "ZF_TOP": 11.4,
- "builder_sha256": "a9f3903380d53bf7dc2e3f8e0bf80f183a6d8e0e87f7da39b411e0195544dc66"
+ "builder_sha256": "30413a4ca83126901b120bbe7607f3842521fc921cf573cec11ee28a1b41d553"
 }

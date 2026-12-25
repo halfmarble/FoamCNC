@@ -24,6 +24,22 @@ export default async function (t) {
   const link = async opts => { const sim = new SimGrbl(opts); const g = await connect(sim, sim.clock); return {sim, g}; };
   const home = async g => { await g.command('$X'); return g.command('$H', 5); };
 
+  // ---- a command waiting behind a lost answer when a reset goes out ----
+  for (const [what, act] of [['answered', g => g.reset()], ['unanswered', async (g, sim) => {
+    const write = sim.write; sim.write = d => { if (d[0] !== 0x18) write.call(sim, d); }; await g.reset(); g.pending = []; sim.write = write; }],
+    ['of the controller itself', async (g, sim) => { sim.injectBanner(); }], ['only asked for', async g => { g.dropWaiting?.(); g.pending = []; }]]) {
+    const {sim, g} = await link();
+    await home(g);
+    sim.setSilent(true); g.send('G4 P0'); await g.clock.sleep(0.3); sim.setSilent(false);      // its ok is lost
+    const n = sim.log.length, p = g.command('M3 S10000');
+    await g.clock.sleep(0.5);
+    const waited = g.pending.length === 1 && sim.log.length === n;
+    await act(g, sim);
+    const [res] = await p; await g.clock.sleep(1);
+    c(`a command waiting behind a lost ok is not sent after a reset (${what})`, waited && res === 'not sent (stopped)' && sim.spindle === 0 && !sim.log.includes('M3 S10000'), `${waited} ${res} ${sim.spindle}`);
+    c(`the next command after that reset is sent (${what})`, (await g.command('$I'))[0] === 'ok');
+  }
+
   // ---- connect  ----
   {
     const sim = new SimGrbl(); const t0 = sim.clock.now();
@@ -78,6 +94,7 @@ export default async function (t) {
     c('homed: cleared by ALARM:1 (hard limit): the ALARM line is the signal', g.homed === false && g.alarm === 1, `alarm ${g.alarm}`);
     await g.clock.sleep(0.6); g.poll(); await g.clock.sleep(0.3);
     c('ALARM:1 lock-out: ? gets no answer, so g.state stays at the last report until the reset', g.statusSeq === seqBefore && g.state === stateBefore && !g.state.startsWith('Alarm'), `${g.state} seq ${g.statusSeq}/${seqBefore}`);
+    c('ALARM:1 lock-out: critical holds the alarm', g.critical === 1, g.critical);
     c('ALARM:1 lock-out: waitStopped times out (false)', (await g.waitStopped(1)) === false);
     const [r1] = await g.command('$X', 1);
     c('after ALARM:1 the controller is locked out: $X gets no answer (timeout), homed stays false', r1 === 'timeout' && g.homed === false, r1);
@@ -85,7 +102,8 @@ export default async function (t) {
     c('after ALARM:1 $H gets no answer either, homed stays false', r2 === 'timeout' && g.homed === false, r2);
     g.realtime(RT_RESET);
     c('a reset ends the lock-out: banner seen, pending cleared, homed false', g.resetSeen === 2 && g.pending.length === 0 && g.homed === false, `${g.resetSeen}`);
-    c('after the reset ? is answered again: Alarm', await g.waitState(s => s.startsWith('Alarm'), 1) && g.statusSeq > seqBefore);
+    c('the banner clears critical', g.critical === null, g.critical);
+    c('after the reset ? is answered again: Alarm', g.state === 'Alarm' && await g.waitState(() => g.statusSeq > seqBefore, 1) && g.state.startsWith('Alarm'), g.state);
     const [ui] = await g.command('$I');
     c('after the reset $I answers ok (the connect path would go on)', ui === 'ok');
     const [ux2] = await g.command('$X'); 
@@ -130,10 +148,16 @@ export default async function (t) {
     sim.setSilent(true);
     const seq = g.statusSeq;
     for (let i = 0; i < 35; i++) { g.poll(); await g.clock.sleep(0.1); }
+    c('silent(): after 3 s of questions with no answer', g.silent() === true);
     c('stale(): over 3 s after the link goes silent, no report parsed meanwhile', g.stale() > 3.0 && g.statusSeq === seq, `${g.stale().toFixed(2)} s`);
     sim.setSilent(false);
     for (let i = 0; i < 4; i++) { g.poll(); await g.clock.sleep(0.1); }
     c('stale(): back near 0 once reports come again', g.stale() < 0.5, g.stale());
+    c('silent(): not once reports come again', g.silent() === false);
+    // a stalled page asks nothing: its ticks then come in one burst, before any answer is heard
+    sim.setSilent(true); g.poll(); await g.clock.sleep(10);
+    for (let i = 0; i < 50; i++) g.poll();
+    c('silent(): not at once after 10 s in which nothing was asked, though stale() is over 3 s', g.silent() === false && g.stale() > 3.0, `${g.asks} asked, stale ${g.stale()}`);
   }
   {
     const {sim, g} = await link(); await home(g);

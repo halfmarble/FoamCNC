@@ -7,17 +7,18 @@ import {fileURLToPath} from 'node:url';
 import {setFixture, clampShape, parkDirection, obstacles, shapeDistance} from '../fixture.js';
 import {readPolys, sheetsFromNames} from '../dxf.js';
 import {pathLength, interpolate, pointInRing, distPointRing, isCCW, segmentsIntersect, signedArea} from '../geom.js';
-import {DEFAULTS, PlanError, offsetPath, tabCure, arcSpans, tabSpans, planSheet, conflicts, hitsWhy, passDepths, why}
+import {DEFAULTS, PlanError, offsetPath, corners, tabCentres, tabSpans, startClear, tabCure, planSheet, conflicts, hitsWhy, passDepths, why}
   from '../cam.js';
 import {DXF_DIR} from './paths.helper.mjs';
+import {PLAIN} from './plain.helper.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const near = (a, b, e = 1e-9) => Math.abs(a - b) <= e;
-const st = {...DEFAULTS};
+const st = {...DEFAULTS, ...PLAIN, stickout: 20.0};   // the clamp-stop checks: plain clamps at stick-out 20 (27.5 parks nothing)
 const st23 = {...st, stickout: 23.0};
 
-const planOrErr = (L, s, absent, src) => {
-  try { return {plan: planSheet(L, s, absent, src)}; } catch (e) { if (e instanceof PlanError) return {err: e.message}; throw e; }
+const planOrErr = (L, s, absent, src, room) => {
+  try { return {plan: planSheet(L, s, absent, src, room)}; } catch (e) { if (e instanceof PlanError) return {err: e.message}; throw e; }
 };
 const stopsOf = o => o.err !== undefined ? o.err : 2 * o.plan.pockets.filter(p => p.clamps.length).length;
 
@@ -29,8 +30,10 @@ export default async function (t) {
   const polysOf = L => readPolys(src.dxf(sheets[L].name));
 
   // ---- DEFAULTS, PlanError, hand cases -------------------------------------------------------------------------
-  t.check('cam.js: DEFAULTS has the 18 keys and their values', Object.keys(DEFAULTS).length === 18 &&
-    DEFAULTS.bit_d === 3.175 && DEFAULTS.stickout === 20 && DEFAULTS.tab_every === 90 && DEFAULTS.climb === false &&
+  t.check('cam.js: DEFAULTS has the 21 keys and their values', Object.keys(DEFAULTS).length === 21 && DEFAULTS.tipbolt === true && DEFAULTS.tip_max === 40 &&
+    DEFAULTS.dry_speed === 5 && DEFAULTS.shoes === false &&
+    DEFAULTS.bit_d === 3.175 && DEFAULTS.stickout === 33 && DEFAULTS.nut_d === 19 &&
+    DEFAULTS.feed === 600 && DEFAULTS.stepdown === 1.6 && DEFAULTS.tab_every === 60 && DEFAULTS.climb === false &&
     DEFAULTS.clear_z === 3 && Object.isFrozen(DEFAULTS));
   t.check('cam.js: PlanError is an Error with its name and message', new PlanError('x') instanceof Error &&
     new PlanError('x').name === 'PlanError' && new PlanError('x').message === 'x');
@@ -46,11 +49,101 @@ export default async function (t) {
   t.check('cam.js: passDepths: a ratio 8.88e-16 over a whole number makes no extra pass (the 1e-9 is needed: ' +
     `ceil(${(8.1 + 0.3) / 1.2}) is ${Math.ceil((8.1 + 0.3) / 1.2)})`,
     Math.ceil((8.1 + 0.3) / 1.2) === 8 && passDepths(8.1, {overcut: 0.3, stepdown: 1.2}).length === 7);
-  t.check('cam.js: arcSpans: n >= 2, evenly spaced, none at the start, span capped at 0.6 L / n',
-    (() => { const a = arcSpans(100, 1, 5); return a.length === 2 && near(a[0][0], 22.5) && near(a[0][1], 27.5) &&
-      near(a[1][0], 72.5); })() && near(arcSpans(10, 2, 99)[0][1] - arcSpans(10, 2, 99)[0][0], 3));
   const sqRing = (a) => [[0, 0], [a, 0], [a, a], [0, a]];
-  t.check('cam.js: tabSpans uses the closed length', near(tabSpans(sqRing(10), 2, 4)[1][0], 30 - 2));
+  // ---- where the tabs go: beside the corners that stick out, then evenly between ---------------------------------
+  const SPAN = 8.175, rect = (w, h) => [[0, 0], [w, 0], [w, h], [0, h]];
+  const wrap = (a, L) => ((a % L) + L) % L, gapsOf = (at, L) => at.map((a, i) => at.length === 1 ? L : wrap(at[(i + 1) % at.length] - a, L));
+  const same = (a, b) => a.length === b.length && a.every((x, i) => near(x, b[i], 1e-6));
+  const circle = (r, n = 180) => Array.from({length: n}, (_, k) => [r * Math.cos(2 * Math.PI * k / n), r * Math.sin(2 * Math.PI * k / n)]);
+  const rc = tabCentres(rect(100, 60), 60, SPAN);
+  t.check(`tabs of a 100 x 60 rectangle: one 12 mm from each corner on the long sides, one half way between each two (${rc.map(x => x.toFixed(0))})`,
+    same(rc, [12, 50, 88, 130, 172, 210, 248, 290]));
+  t.check('tabs of the same rectangle run the other way round lie on the same points', (() => {
+    const back = rect(100, 60).reverse(), pt = (p, s) => interpolate(p, s, true);
+    const a = rc.map(s => pt(rect(100, 60), s)), b = tabCentres(back, 60, SPAN).map(s => pt(back, s));
+    return a.length === b.length && a.every(p => b.some(q => Math.hypot(p[0] - q[0], p[1] - q[1]) < 1e-6));
+  })());
+  t.check('a long edge gets more tabs, evenly: 312 x 20 has gaps of at most 60 along each long side, all equal there', (() => {
+    const at = tabCentres(rect(312, 20), 60, SPAN).filter(s => s < 312), g = at.slice(1).map((x, i) => x - at[i]);
+    return near(at[0], 12) && near(at[at.length - 1], 300) && at.length === 6 && g.every(x => near(x, 57.6, 1e-6));
+  })());
+  t.check('a side shorter than 24 mm has its tab half way along it, and two corners share it: a 20 mm square has 3 or 4 tabs, no two within 2 spans of each other but the added one',
+    (() => { const at = tabCentres(sqRing(20), 60, SPAN); return at.length >= 3 && at.length <= 4 && at.every(s => near(s % 20, 10, 5.1)); })());
+  t.check('a round pocket: no corners, tabs evenly spaced, none at the start', (() => {
+    const c = circle(31), L = pathLength(c, true), at = tabCentres(c, 60, SPAN);
+    return corners(c).length === 0 && at.length === 4 && gapsOf(at, L).every(g => near(g, L / 4, 1e-6)) && near(at[0], L / 8, 1e-6);
+  })());
+  t.check('at least 3 tabs, 2 on a loop under 6 spans', tabCentres(circle(9), 60, SPAN).length === 3 && tabCentres(circle(7), 60, SPAN).length === 2);
+  const ell = [[0, 0], [90, 0], [90, 40], [40, 40], [40, 90], [0, 90]];
+  t.check('an L: 6 corners, the one that goes in is told apart and gets no tab of its own', (() => {
+    const c = corners(ell), L = pathLength(ell, true), at = tabCentres(ell, 1e9, SPAN);
+    return c.length === 6 && c.filter(k => k.turn < 0).length === 1 && near(c.find(k => k.turn < 0).at, 180) && at.length === 5 &&
+      at.every(s => Math.abs(s - 180) > SPAN / 2) && c.filter(k => k.turn > 0).every(k => at.some(s => near(Math.min(wrap(s - k.at, L), wrap(k.at - s, L)), 12)));
+  })());
+  t.check('a corner is found whole wherever the path starts, also inside its fillet', (() => {
+    const r = offsetPath(rect(60, 40), 1.5875, false);
+    const fil = [[57, 0], ...Array.from({length: 9}, (_, k) => [57 + 3 * Math.sin(k * Math.PI / 16), 3 - 3 * Math.cos(k * Math.PI / 16)]), [60, 40], [0, 40], [0, 0]];
+    return corners(r).length === 4 && fil.every((_, k) => corners([...fil.slice(k), ...fil.slice(0, k)]).length === 4);
+  })());
+  t.check('two corners too close for a tab each share one midway: a 35 x 20 rectangle has it 17.5 mm from both, on each long side', (() => {
+    const at = tabCentres(rect(35, 20), 60, SPAN); return [17.5, 72.5].every(x => at.some(s => near(s, x, 1e-6))) && at.length === 3;
+  })());
+  t.check('a rounded corner is one corner up to a radius of 10 mm on the path; a round pocket of any size and a strip\'s round ends have none', (() => {
+    const round = r => { const c = []; for (const [x, y, q] of [[100 - r, r, 3], [100 - r, 60 - r, 0], [r, 60 - r, 1], [r, r, 2]]) {
+      for (let k = 0; k <= 24; k++) { const a = Math.PI / 2 * (q + k / 24); c.push([x + r * Math.cos(a), y + r * Math.sin(a)]); } } return c; };
+    const strip = r => [...Array.from({length: 33}, (_, k) => [100 + r * Math.sin(Math.PI * k / 32), -r * Math.cos(Math.PI * k / 32)]),
+      ...Array.from({length: 33}, (_, k) => [-r * Math.sin(Math.PI * k / 32), r * Math.cos(Math.PI * k / 32)])];
+    return [0.5, 2, 5, 8, 9.8].every(r => { const c = corners(round(r)); return c.length === 4 && c.every(k => near(k.turn, Math.PI / 2, 0.1)); }) &&
+      corners(round(14)).length === 0 && [3, 5, 7, 12, 40].every(r => corners(circle(r)).length === 0) && [4, 6, 10].every(r => corners(strip(r)).length === 0);
+  })());
+  t.check('a 45 degree chamfer has two corners, on all four of them, whatever its size', [8, 10, 12, 15].every(c =>
+    corners(offsetPath([[c, 0], [100 - c, 0], [100, c], [100, 60 - c], [100 - c, 60], [c, 60], [0, 60 - c], [0, c]], 1.5875, false)).length === 8));
+  t.check('rounded corners of 45, 51.4, 60, 72 and 90 degrees are all found, at outline radii of 1.7 to 10 mm', (() => {
+    const poly = (m, r) => { const out = [], R = 50 / (2 * Math.sin(Math.PI / m)), k = R - r / Math.cos(Math.PI / m);
+      for (let i = 0; i < m; i++) { const a = 2 * Math.PI * i / m, c = [k * Math.cos(a), k * Math.sin(a)], w = Math.PI / m;
+        for (let j = 0; j <= 12; j++) { const b = a - w + 2 * w * j / 12; out.push([c[0] + r * Math.cos(b), c[1] + r * Math.sin(b)]); } } return out; };
+    return [8, 7, 6, 5, 4].every(m => [1.7, 2, 3, 5, 8, 10].every(r => [false, true].every(cl => corners(offsetPath(poly(m, r), 1.5875, cl)).length === m)));
+  })());
+  t.check('a corner that goes in next to an arc that bends the other way is found, at the corner', (() => {
+    const arc = Array.from({length: 33}, (_, k) => [50 + 10 * Math.cos(Math.PI * k / 32), 40 + 10 * Math.sin(Math.PI * k / 32)]);
+    const p = [[0, 0], [100, 0], [100, 40], ...arc, [0, 40]], c = corners(p).filter(k => k.turn < 0);
+    return c.length === 2 && near(c[0].at, 180, 0.1) && near(c[1].at, 180 + 20 * 32 * Math.sin(Math.PI / 64), 0.1);
+  })());
+  t.check('startClear: a tab just past the start moves the start back, not past the whole tab', (() => {
+    const c = circle(31), r = startClear(c, [[0.5, 8.7], [90, 98]]); return near(r.tabs[0][0], 2, 1e-6) && r.tabs.length === 2;
+  })());
+  t.check('a spread tab that would land on a corner is moved just off it', (() => {
+    const at = tabCentres(ell, 45, SPAN), L = pathLength(ell, true);
+    return corners(ell).every(k => at.every(s => Math.min(wrap(s - k.at, L), wrap(k.at - s, L)) >= SPAN / 2 + 1 - 1e-9)) && gapsOf(at, L).every(g => g <= 45 + 1e-6);
+  })());
+  {
+    const c = circle(31), L = pathLength(c, true), over = [[-3, 5], [L / 2 - 4, L / 2 + 4]], r = startClear(c, over);
+    t.check('startClear: a tab over the start moves the start 2 mm past its nearer end; the loop and the tabs stay where they were',
+      near(pathLength(r.path, true), L, 1e-6) && r.tabs.every(([a, b]) => a >= 2 - 1e-6 && b <= L - 2 + 1e-6) &&
+      near(Math.min(r.tabs[0][0], L - r.tabs[1][1]), 2, 1e-6) && over.every(([a, b]) => { const p = interpolate(c, wrap((a + b) / 2, L), true);
+        return r.tabs.some(([x, y]) => { const q = interpolate(r.path, (x + y) / 2, true); return Math.hypot(p[0] - q[0], p[1] - q[1]) < 1e-6; }); }));
+    t.check('startClear: a start clear of the tabs is left alone', (() => { const tb = [[5, 13], [90, 98]], q = startClear(c, tb); return q.path === c && q.tabs === tb; })());
+  }
+  {                                                  // every setting a user can type: random star-shaped loops
+    let seed = 7, bad = [], cures = 0;
+    const rnd = () => (seed = (seed * 16807) % 2147483647) / 2147483647;
+    for (let k = 0; k < 400; k++) {
+      const n = 3 + Math.floor(rnd() * 12), R = 4 + rnd() * 90;
+      const p = Array.from({length: n}, (_, i) => { const th = 2 * Math.PI * i / n, r = R * (0.4 + 0.6 * rnd()); return [r * Math.cos(th), r * Math.sin(th)]; });
+      if (rnd() < 0.5) p.reverse();
+      const every = 5 + rnd() * 120, span = 3.2 + rnd() * 30, L = pathLength(p, true), sp = tabSpans(p, every, span), mid = sp.map(([a, b]) => (a + b) / 2);
+      const r = startClear(p, sp), ends = r.tabs.flat();
+      if (!(sp.length >= 2 && gapsOf(mid, L).every(g => g <= every + 1e-6) && ends.every((x, i) => !i || x > ends[i - 1]) && ends[0] > 0 && ends[ends.length - 1] < L &&
+        near(pathLength(r.path, true), L, 1e-6) && sp.every(([a, b]) => b - a <= span + 1e-9))) bad.push(k);
+      const s2 = {...st, tab_every: every, tab_w: rnd() * 6}, foam = (e, w) => Math.min(...tabSpans(p, e, w + st.bit_d).map(([a, b]) => b - a)) - st.bit_d;
+      if (foam(every, s2.tab_w) < 1) {
+        const cure = tabCure(p, s2); cures++;
+        if (cure.startsWith('set tab_w to ') ? foam(every, parseFloat(cure.slice(13))) < 0.999 : cure.endsWith('widen tab_w to 2') ? foam(L, 2) < 0.999 : cure.endsWith('fewer tabs') ? foam(L, s2.tab_w) < 0.999 : foam(L, 2) >= 1) bad.push('cure ' + k);
+      }
+    }
+    t.check(`400 random loops and settings: tabs in order, apart, at most tab_every apart, clear of the start; the cure named clears (${cures} refusals)`,
+      bad.length === 0 && cures > 20, {detail: bad.slice(0, 8).join(' ')});
+  }
   // offsetPath: a 20 mm square, bit r 1.5875
   const op = offsetPath(sqRing(20), 1.5875, false);
   t.check('cam.js: offsetPath on a square: clockwise, length of the shrunk square, more than 4 points (the start is inserted)',
@@ -89,7 +182,7 @@ export default async function (t) {
     plans[L] = plan;
     const polys = polysOf(L);
     t.check(`${L}: ${plan.pockets.length} of ${polys.length - 1} pockets planned`, plan.pockets.length === polys.length - 1);
-    let worstIn = 1e9, worstOut = 0, tabsOk = true;
+    let worstIn = 1e9, worstOut = 0, tabsOk = true, cornersOk = true;
     for (const p of plan.pockets) {
       nPockets++;
       const Lp = pathLength(p.path, true);
@@ -100,13 +193,17 @@ export default async function (t) {
       const d = pts.map(q => distPointRing(q, p.outline));
       worstIn = Math.min(worstIn, inside ? Math.min(...d) : -1);
       worstOut = Math.max(worstOut, Math.max(...d) - r);
-      tabsOk = tabsOk && p.tabs.length >= 2;
+      const mid = p.tabs.map(([a, b]) => (a + b) / 2), away = (a, b) => Math.min(wrap(a - b, Lp), wrap(b - a, Lp));
+      tabsOk = tabsOk && p.tabs.length >= 3 && gapsOf(mid, Lp).every(g => g <= st.tab_every + 1e-6);
+      cornersOk = cornersOk && corners(p.path).every(c => p.tabs.every(([a, b]) => away(c.at, (a + b) / 2) > (b - a) / 2) &&
+        (c.turn < 0 || mid.some(m => away(m, c.at) <= 20)));
     }
     t.check(`${L}: 2000+ points of every path inside its pocket, ${worstIn.toFixed(3)} to ${(worstOut + r).toFixed(3)} mm ` +
       `from its edge (bit radius ${r.toFixed(4)}; allowed -0.02 / +0.03)`, worstIn >= r - 0.02 && worstOut <= 0.03);
     t.check(`${L}: every path clockwise (conventional milling with an M3 spindle, the default)`,
       plan.pockets.every(p => !isCCW(p.path)));
-    t.check(`${L}: every pocket has at least 2 tabs`, tabsOk);
+    t.check(`${L}: every pocket has at least 3 tabs, no two neighbours more than tab_every apart`, tabsOk);
+    t.check(`${L}: every corner that sticks out has a tab near it, and no tab lies on a corner`, cornersOk);
     // new at plan level: the ones the gcode checks (deepest Z, lifts) rest on
     t.check(`${L}: every tab leaves >= 1 mm of foam and the passes end at -overcut`,
       plan.pockets.every(p => p.tabs.every(([s0, s1]) => s1 - s0 - st.bit_d >= 1.0 && s0 > 0 && s1 < pathLength(p.path, true))) &&
@@ -144,6 +241,12 @@ export default async function (t) {
   t.check(`plan, stick-out 20: E, G, I need no clamp parked (${[s20.E, s20.G, s20.I]})`, 'EGI'.split('').every(L => s20[L] === 0));
   t.check('stick-out 22: every sheet plans', Object.values(sweep[22]).every(v => Number.isInteger(v)));
   t.check('plan, stick-out 23: no sheet needs a clamp parked', Object.values(sweep[23]).every(v => v === 0));
+  {
+    const stops = s => letters.map(L => stopsOf(planOrErr(L, s, [], src)));
+    const tip = stops({}), bare = stops(PLAIN), shod = stops({...PLAIN, shoes: true});
+    t.check(`plan, the defaults (tip-bolt clamps), and plain clamps at stick-out 27.5 with shoes and without: every sheet plans with no clamp parked (${tip} | ${bare} | ${shod})`,
+      [...tip, ...bare, ...shod].every(v => v === 0));
+  }
   const planC = planSheet('C', st, [], src);
   const withClamps = planC.pockets.filter(p => p.clamps.length);
   t.check(`plan, C at stick-out 20: ${withClamps.length} pockets need a clamp parked (5 expected: 10 stops)`,
@@ -173,27 +276,29 @@ export default async function (t) {
   t.check(`stick-out 8 refused, naming the cure: ${(e8.err ?? 'PLANNED').slice(0, 80)}...`,
     e8.err !== undefined && e8.err.includes('bolt') && e8.err.includes('(stickout)'));
   t.check('stick-out 8: no plan is made', e8.plan === undefined && e8.err !== undefined);
+  {
+    const parkedOf = o => o.plan.pockets.flatMap(p => Object.entries(p.park).map(([n, d]) => `${n}:${d}`));
+    const plain = planOrErr('J', st23, [], src), shod = planOrErr('J', {...st23, shoes: true}, [], src);
+    t.check(`sheet J at stick-out 23: no clamp parked without shoes (${plain.plan && parkedOf(plain).length}); with shoes back@245 and back@341.5 are parked (${shod.plan && parkedOf(shod).join(' ')})`,
+      plain.plan !== undefined && shod.plan !== undefined && parkedOf(plain).length === 0 &&
+      parkedOf(shod).join(' ') === 'back@245:-1 back@341.5:1');
+  }
   const eA = planOrErr('A', st, [], src);
   t.check(`sheet A refused: ${eA.err}`, eA.err !== undefined && eA.err.includes('no pockets'));
   t.check('sheet A: no plan is made', eA.plan === undefined && eA.err !== undefined);
   const eZ = planOrErr('Z', st, [], src);
   t.check('a sheet that is not there: "no sheet Z in <dir>"', eZ.err === `no sheet Z in ${DXF_DIR}`, {detail: String(eZ.err)});
-  t.check('a 32 mm loop still gets 2 tabs (narrower)', tabSpans([[0, 0], [8, 0], [8, 8], [0, 8]], 1, 8.175).length === 2);
-  const cShort = tabCure(12.0, 2, st);
-  const big = tabSpans([[0, 0], [3, 0], [3, 3], [0, 3]], 2, 1000 + st.bit_d);
+  t.check('a 32 mm loop still gets 2 tabs', tabSpans(sqRing(8), 60, SPAN).length === 2);
+  const cShort = tabCure(sqRing(3), st);
   t.check(`a 12 mm loop: no tab_w is named, and none helps: ${cShort}`,
-    cShort.includes('no tab_w helps') && !cShort.includes('tab_every') && !cShort.includes('widen') &&
-    Math.min(...big.map(([a, b]) => b - a)) - st.bit_d < 1.0);
-  const edge = tabCure(13.916666666666668, 2, st);
-  const feShort = tabCure(11.3, 5, st), feLong = tabCure(98.0, 20, st);
-  t.check('the rounding edge names no tab_w; tab_every only where 2 tabs would clear',
-    !edge.includes('widen') && !feShort.includes('tab_every') && feLong.includes('raise tab_every'));
-  const feNarrow = tabCure(98.0, 20, {...st, tab_w: 0.5});
-  t.check(`tab_every hint names the width too when tab_w alone would not clear: ${feNarrow.slice(-60)}`,
+    cShort.includes('no tab_w helps') && !cShort.includes('tab_every') && !cShort.includes('set tab_w') &&
+    Math.min(...tabSpans(sqRing(3), 60, 1000).map(([a, b]) => b - a)) - st.bit_d < 1.0);
+  const feLong = tabCure(sqRing(24.5), {...st, tab_every: 4.9}), feNarrow = tabCure(sqRing(24.5), {...st, tab_every: 4.9, tab_w: 0.5});
+  t.check(`tab_every hint where fewer tabs would clear, with the width too when tab_w alone would not: ${feNarrow.slice(-60)}`,
     feLong.endsWith('for fewer tabs') && feNarrow.endsWith('for fewer tabs and widen tab_w to 2'));
   const eTab = planOrErr('C', {...st, tab_w: 0.5}, [], src);
   t.check('sheet C at tab_w 0.5: refused, naming tab_w 2',
-    eTab.err !== undefined && eTab.err.includes('widen tab_w to 2 or more'),
+    eTab.err !== undefined && eTab.err.includes('set tab_w to 2, or'),
     {detail: String(eTab.err).slice(0, 200)});
   t.check('sheet C at tab_w 0.5: no plan is made', eTab.plan === undefined && eTab.err !== undefined);
   const eTab2 = planOrErr('C', {...st, tab_w: 2.0}, [], src);
@@ -201,6 +306,11 @@ export default async function (t) {
     {detail: String(eTab2.err).slice(0, 200)});
   t.check('sheet C at tab_w 2: no PlanError', eTab2.err === undefined,
     {detail: String(eTab2.err).slice(0, 200)});
+  t.check('tab_every 45, where a tab falls on the start of a pocket of I and J: the start is moved clear of it', ['I', 'J'].every(l => {
+    const pl = planOrErr(l, {...DEFAULTS, tab_every: 45}, [], src).plan;
+    return pl.pockets.every(p => p.tabs.every(([a, b]) => a >= 1 - 1e-6 && b <= pathLength(p.path, true) - 1 + 1e-6)) &&
+      pl.pockets.some(p => { const r = offsetPath(p.outline, st.bit_d / 2, false); return Math.hypot(r[0][0] - p.path[0][0], r[0][1] - p.path[0][1]) > 1; });
+  }));
   t.check('tab_h 0 plans with no tabs', planOrErr('E', {...st, tab_h: 0}, [], src).plan.pockets.every(p => p.tabs.length === 0));
 
   // ---- absent clamps  --------------------------------------------------------
@@ -226,10 +336,34 @@ export default async function (t) {
     JSON.stringify(clampsOf(planC)));
 
   // ---- refusals and margins ---------------------------------------------------
-  const eSafe = planOrErr('C', {...st, stickout: 8.0, safe_z: 5.0}, [], src);
-  t.check(`safe_z under the fixture's tops: the clearance clause is there and listed first, before the pocket clauses: ${(eSafe.err ?? 'PLANNED').slice(0, 90)}`,
-    eSafe.err !== undefined && eSafe.err.startsWith("sheet C: clearance height Z5 is under the fixture's highest top ") &&
-    eSafe.err.includes('; pocket 1: the cutter still meets'));
+  const eNut = planOrErr('C', {...st, stickout: 8.0}, [], src, 15.7);
+  t.check(`a nut that would not pass over the fixture at the travel height is refused, and that is listed first: ${(eNut.err ?? 'PLANNED').slice(0, 90)}`,
+    eNut.err !== undefined && eNut.err.startsWith('sheet C: travel at the top, Z15.7: the collet nut would not pass 3 mm over') &&
+    eNut.err.includes('; pocket 1: the cutter still meets'));
+  {
+    // the collet nut and the top of the foam, with the default clamps where a check does not say otherwise
+    const said = (z, top, least) => `at full depth the collet nut's bottom would be at Z${z}, below the top of the foam at Z${top}: ` +
+      `the stick-out (stickout) must be at least ${least} mm`;
+    const c129 = planOrErr('C', {stickout: 12.9}, [], src), g63 = planOrErr('G', {stickout: 6.3, body_z: 14}, [], src);
+    t.check('C at stick-out 12.9 is refused for the nut in the foam alone, naming 13 mm', c129.err === `sheet C: ${said('12.6', '12.7', '13')}`,
+      {detail: String(c129.err)});
+    t.check('C at 13 (the stick-out named) and at 13.1 is planned', [13, 13.1].every(so => planOrErr('C', {stickout: so}, [], src).plan !== undefined));
+    t.check('G at 6.3 with body_z 14 is refused for the nut in the foam alone, naming 6.65 mm', g63.err === `sheet G: ${said('6', '6.35', '6.65')}`,
+      {detail: String(g63.err)});
+    const g665 = planOrErr('G', {stickout: 6.65, body_z: 14}, [], src);
+    t.check('G at 6.65 (the stick-out named) with body_z 14 is planned', g665.plan !== undefined, {detail: String(g665.err)});
+    const deep = planOrErr('C', {stickout: 13.1, overcut: 0.5}, [], src);
+    t.check('a deeper overcut takes a longer stick-out: C at 13.1 with overcut 0.5 is refused, naming 13.2 mm',
+      deep.err === `sheet C: ${said('12.6', '12.7', '13.2')}`, {detail: String(deep.err)});
+    const c1299 = planOrErr('C', {stickout: 12.99}, [], src);
+    t.check('C at 12.99, just under the limit, is refused', c1299.err === `sheet C: ${said('12.69', '12.7', '13')}`, {detail: String(c1299.err)});
+    const up = planOrErr('C', {stickout: 13, overcut: 0.304}, [], src);
+    t.check('the stick-out named is rounded up, and the two heights never read the same: C at 13 with overcut 0.304, naming 13.01 mm',
+      up.err === `sheet C: ${said('12.696', '12.7', '13.01')}`, {detail: String(up.err)});
+    const plain = planOrErr('C', {tipbolt: false, stickout: 12.9, body_z: 30}, [], src);
+    t.check('plain clamps too: C at 12.9 with body_z 30 is refused for the nut in the foam alone', plain.err === `sheet C: ${said('12.6', '12.7', '13')}`,
+      {detail: String(plain.err)});
+  }
   const eJ = planOrErr('J', st, [], src);
   t.check("' with the clamps parked' is said for a pocket that has clamps parked (C at 8) and not for one with none (J at 20)",
     e8.err.includes(' with the clamps parked: a longer stick-out (stickout) raises the nut and body over it') &&

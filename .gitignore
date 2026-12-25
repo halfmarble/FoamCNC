@@ -3,3 +3,6 @@ __pycache__/
 node_modules/
 fixture/stl/preview_*.stl
 /web/local.js
+
+# Blender backup files
+*.blend1

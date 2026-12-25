@@ -3,8 +3,8 @@
 import {readFileSync} from 'node:fs';
 import {join} from 'node:path';
 import {WEB_DIR} from './paths.helper.mjs';
-import {setFixture, railPoint, railDir, clampHeights, clampShape, parkWords, parkDirection, obstacles, clampName,
-  shapeDistance, BOLT_HEAD_D, BOLT_HEAD_H} from '../fixture.js';
+import {setFixture, railPoint, railDir, clampHeights, clampShape, parkWords, parkDirection, obstacles, clampName, tipReach, gripBolt,
+  shapeDistance, clampTop, shoesOn, BOLT_HEAD_D, BOLT_HEAD_H} from '../fixture.js';
 
 const near = (a, b, e = 1e-9) => Math.abs(a - b) <= e;
 const sq = (x0, y0, x1, y1) => [[x0, y0], [x1, y0], [x1, y1], [x0, y1]];
@@ -57,6 +57,24 @@ export default async function (t) {
     shapeDistance(sq(0, 0, 2, 2), sq(1, 1, 3, 3)) === 0 && shapeDistance(sq(0, 0, 9, 9), sq(2, 2, 3, 3)) === 0 &&
     shapeDistance(sq(2, 2, 3, 3), sq(0, 0, 9, 9)) === 0);
 
+  // ---- shoes: half clamps wearing slip-on shoes on the 1/4 in sheets --------------------------------------
+  const [barS, headS] = clampHeights(6.35, true);
+  t.check(`fixture.js: with shoes a 1/4 in sheet has the half clamp's heights (bar ${barS.toFixed(2)}, head ${headS.toFixed(2)})`,
+    near(barS, 19.1, 1e-6) && near(headS, 24.1, 1e-6) && near(clampTop(6.35, true), 20.45, 1e-6) &&
+    near(clampTop(6.35), 12.75, 1e-6));
+  t.check('fixture.js: shoesOn only for a 1/4 in sheet with the setting on', shoesOn(6.35, true) && !shoesOn(6.35, false) &&
+    !shoesOn(12.7, true) && !shoesOn(6.35, undefined));
+  const obS = obstacles(6.35, [], {}, true);
+  const barF = obS.find(o => o.name === 'front@15'), boltF = obS.find(o => o.name === 'front@15 bolt');
+  const fxs = barF.shape.map(p => p[0]), fys = barF.shape.map(p => p[1]);
+  t.check('fixture.js: obstacles with shoes: front@15 bar top 20.45, bolt top 24.10, 8.35 a side, toe reach 20.6 from the bolt',
+    near(barF.top, 20.45, 1e-6) && near(boltF.top, 24.1, 1e-6) && near(Math.max(...fxs) - 15, 8.35, 1e-6) &&
+    near(15 - Math.min(...fxs), 8.35, 1e-6) && near(Math.max(...fys), -F.CLAMP_SET + 20.6, 1e-6),
+    {detail: `${barF.top} ${boltF.top} ${Math.min(...fxs)}..${Math.max(...fxs)} ${Math.max(...fys)}`});
+  t.check('fixture.js: shoes change nothing on a 1/2 in sheet, and nothing when off',
+    JSON.stringify(obstacles(12.7, [], {}, true)) === JSON.stringify(obstacles(12.7)) &&
+    JSON.stringify(obstacles(6.35, [], {}, false)) === JSON.stringify(obstacles(6.35)));
+
   const obs = obstacles(12.7);
   t.check('fixture.js: obstacles = 10 clamps + 10 bolts + 3 cams, bolts and cams are 128-gons',
     obs.length === 23 && obs.filter(o => o.kind === 'cam').length === 3 &&
@@ -68,6 +86,18 @@ export default async function (t) {
     .find(o => o.name === 'front@15').shape) === JSON.stringify(clampShape('front', 15, 1)) &&
     JSON.stringify(obstacles(12.7, [], {'front@15': 1}).find(o => o.name === 'front@111').shape) ===
     JSON.stringify(clampShape('front', 111, 0)));
+  // ---- tipReach: a tip-bolt clamp slides in to its limit, or to 3 mm from the first pocket -----------------
+  const all = v => F.CLAMPS.every(([r, s]) => v[clampName(r, s)] === (r === 'left' || r === 'right' ? 16 : 40));
+  const free = tipReach([], 12.7, 40), one = tipReach([sq(100, 30, 122, 60)], 12.7, 40), ball = tipReach([sq(100, 30, 122, 60)], 6.35, 40);
+  t.check('fixture.js: tipReach with no pocket: 40 mm front and back, 16 at the sides (the slot\'s end); a limit of 12 keeps all at 12',
+    all(free) && Object.values(tipReach([], 12.7, 12)).every(v => v === 12), {detail: JSON.stringify(free)});
+  t.check('fixture.js: tipReach stops front@111 at 27 mm, 3 mm short of a pocket at Y 30 (26 with the ball, 0.85 mm longer), and no other clamp',
+    one['front@111'] === 27 && ball['front@111'] === 26 && all({...one, 'front@111': 40}), {detail: JSON.stringify([one, ball])});
+  const slid = obstacles(12.7, [], {}, 'tipbolt', {'front@111': 27}), ysOf = n => slid.find(o => o.name === n).shape.map(p => p[1]);
+  t.check('fixture.js: obstacles moves the slid clamp\'s bar and grip bolt, not its fence bolt nor another clamp',
+    near(Math.max(...ysOf('front@111')), 27) && near(Math.min(...ysOf('front@111')), -73.187, 0.002) && near(Math.max(...ysOf('front@245')), 12) &&
+    near(Math.max(...ysOf('front@111 grip bolt')) - BOLT_HEAD_D / 2, gripBolt(12.7, 27).reach, 0.01) && near(Math.max(...ysOf('front@111 bolt')) - BOLT_HEAD_D / 2, -F.CLAMP_SET, 0.01),
+    {detail: JSON.stringify([ysOf('front@111'), ysOf('front@111 grip bolt').length])});
   const pd = F.CLAMPS.map(([r, s]) => parkDirection(r, s, 12.7));
   t.check('fixture.js: parkDirection answers +1, -1 or null for every clamp', pd.every(d => d === 1 || d === -1 || d === null));
 }

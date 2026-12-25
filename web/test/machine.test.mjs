@@ -6,7 +6,7 @@
 // run on the rails, the bit tip stands on the spoilboard).
 import {DEFAULTS} from '../cam.js';
 import {TRAVEL} from '../job.js';
-import {GROUPS, HOME_FRONT_LEFT, buildMachine, cameraViews, groupOffsets} from '../machine.js';
+import {GROUPS, HOME_FRONT_LEFT, SEE_THROUGH, buildMachine, cameraViews, fade, groupOffsets, hidesBoard} from '../machine.js';
 
 const TOUCH = 0.1;
 
@@ -77,6 +77,66 @@ export default async function (t) {
   try { groupOffsets([0, NaN, 0]); } catch { threw = true; }
   t.check('machine: a tip position that is not three numbers is refused', threw);
 
+  const post = {name: 'post', group: 'base', shape: 'box', size: [10, 10, 200], at: [-TRAVEL[0], -TRAVEL[1], 0],
+    colour: 0, source: 'photo'};
+  // --- what moves, between the eye and the board ---
+  const views = cameraViews(), back = [-200, 0, 10], front = [-200, -380, 10], base = parts.filter(p => p.group === 'base');
+  const block = (size, at) => [...base, {...post, group: 'gantry', size, at}];
+  for (const [name, list, at, eye, hides] of [
+    ['from the front view, the gantry at the front', parts, front, views.photo.position, true],
+    ['from above', parts, front, views.top.position, true],
+    ['from the back, the gantry at the back', parts, back, [-200, 1500, 500], true],
+    ['from the front, low, the gantry at the back and all of it above the lines to the board', parts, back,
+      [-200, -1500, 300], false],
+    ['the bit alone, under the eye', parts.filter(p => p.group === 'base' || p.name === 'bit'), [-200, -210, 10], [-200, -210, 900], false],
+    ['the base alone', base, front, views.photo.position, false],
+    ['a part under the board, seen from below', block([60, 60, 200], [0, 0, -120]), [-200, -190, 0], [-200, -190, -800], false],
+    ['a part behind the eye', block([10, 60, 200], [3000, 0, 0]), [0, -190, 0], [2000, -190, 60], false],
+    ['a part past the board', block([10, 60, 200], [-3000, 0, 0]), [0, -190, 0], [2000, -190, 60], false],
+    ['a part above the eye', block([60, 60, 20], [300, 0, 200]), [0, -190, 0], [2000, -190, 60], false],
+    ['a thin part between the eye and the board', block([1, 1, 200], [300, 0, 0]), [0, -190, 0], [2000, -190, 60], true],
+  ]) {
+    t.check(`machine: hidesBoard ${name}: ${hides}`, hidesBoard(list, at, eye) === hides);
+  }
+  // against straight lines to a fine grid over the board: what a line meets is found, and no more than that is found
+  const meets = (p, at, a, b) => {
+    const o = groupOffsets(at)[p.group];
+    let from = 0, to = 1;
+    for (let k = 0; k < 3; k++) {
+      const d = b[k] - a[k] || 1e-12, u = (p.at[k] + o[k] - p.size[k] / 2 - a[k]) / d, v = (p.at[k] + o[k] + p.size[k] / 2 - a[k]) / d;
+      from = Math.max(from, Math.min(u, v));
+      to = Math.min(to, Math.max(u, v));
+    }
+    return from <= to;
+  };
+  let missed = 0, extra = 0, hidden = 0, asked = 0;
+  for (let n = 0; n < 60; n++) {
+    const r = k => (Math.sin(n * 12.9898 + k * 78.233) * 43758.5453 % 1 + 1) % 1;       // the same places every time
+    const at = [-400 * r(0), -380 * r(1), 55 * r(2)], turn = 2 * Math.PI * r(3), eye = [-200 + 1300 * Math.cos(turn), -190 + 1300 * Math.sin(turn), 60 + 900 * r(4)];
+    const size = [20 + 80 * r(5), 20 + 80 * r(6), 20 + 60 * r(7)], where = [500 * r(8) - 250, 500 * r(9) - 250, 30 + 150 * r(10)], one = block(size, where).at(-1);
+    let met = false;
+    for (let x = -437.5; x <= 37.5 && !met; x += 2.5) for (let y = -409.5; y <= 29.5 && !met; y += 2.5) met = meets(one, at, eye, [x, y, 0]);
+    const says = hidesBoard([...base, one], at, eye), smaller = hidesBoard([...base, {...one, size: size.map(v => v - 8)}], at, eye);
+    asked++; hidden += Number(says);
+    if (met && !says) missed++;
+    if (smaller && !met) extra++;
+  }
+  t.check('machine: hidesBoard finds what 33,000 straight lines to the board find, at 60 places', missed === 0 && extra === 0 && hidden > 5 && hidden < asked - 5,
+    {detail: `missed ${missed}, extra ${extra}, hidden ${hidden} of ${asked}`});
+  let turns = 0, was = true;
+  for (let y = -317; y <= -5; y++) { const now = hidesBoard(parts, [-390.75, y, 44], views.photo.position); if (now !== was) turns++; was = now; }
+  t.check('machine: on the way from the zero corner to the back the front view changes to solid once, and not back', turns <= 1, {detail: String(turns)});
+
+  // --- the fade ---
+  const play = (state, hiding, seconds) => { for (let n = 0; n < Math.round(seconds * 100); n++) state = fade(state, hiding, 0.01); return state; };
+  const solid = {opacity: 1, free: 0}, faint = play(solid, true, 0.3);
+  t.check('machine: what hides the board is see-through in 0.25 s, stays so 1 s after it no longer does, then turns solid',
+    faint.opacity === SEE_THROUGH && play(solid, true, 0.1).opacity > SEE_THROUGH && play(faint, false, 0.9).opacity === SEE_THROUGH &&
+    play(faint, false, 1.4).opacity === 1 && play(solid, false, 2).opacity === 1);
+  let blinks = faint;
+  for (let n = 0; n < 20; n++) blinks = play(play(blinks, false, 0.8), true, 0.1);
+  t.check('machine: a part that comes and goes at the board\'s edge does not blink', blinks.opacity === SEE_THROUGH);
+
   // --- the base against what moves ---
   for (const [name, opts] of [['the default settings', {}], ['a 12 mm stick-out', {settings: {stickout: 12}}],
     ['the home corner flipped', {homeFrontLeft: false}]]) {
@@ -84,8 +144,6 @@ export default async function (t) {
     t.check(`machine: no base part meets a moving part at the 8 travel corners (${name})`, hit.length === 0,
       {detail: `${hit.length}: ${hit.slice(0, 5).join('; ')}`});
   }
-  const post = {name: 'post', group: 'base', shape: 'box', size: [10, 10, 200], at: [-TRAVEL[0], -TRAVEL[1], 0],
-    colour: 0, source: 'photo'};
   t.check('machine: the corner test sees a post stood in the travel',
     crashes([...parts, post]).some(h => h.startsWith('post / bit')));
 
@@ -166,6 +224,15 @@ export default async function (t) {
     Math.max(...board(list).map(b => b.max[k])) >= 0);
   t.check('machine: the spoilboard covers the travel, flipped too', board(flipped).length >= 2 && covers(parts) &&
     covers(flipped), {detail: `${board(flipped).length} panels`});
+  // from each side of the board out to the nearest gantry part that comes lower than 30 mm
+  const off = (x, s) => s * (x + TRAVEL[0] / 2), low = list => list.filter(p => p.group === 'gantry' && boxOf(p, [0, 0, 0]).min[2] < 30);
+  const gaps = list => [-1, 1].map(s => Math.min(...low(list).filter(p => off(p.at[0], s) > 0).map(p => off(p.at[0], s) - p.size[0] / 2)) -
+    Math.max(...board(list).flatMap(b => [off(b.min[0], s), off(b.max[0], s)])));
+  t.check('machine: the gantry passes 2 mm outside the board on both sides, flipped too',
+    [...gaps(parts), ...gaps(flipped)].every(g => Math.abs(g - 2) < 1e-9), {detail: `${gaps(parts)} / ${gaps(flipped)}`});
+  const edge = (n, end) => boxOf(named(parts, n), [0, 0, 0])[end][0];
+  const rails = [edge('mdf left', 'min') - edge('Y rail left', 'max'), edge('Y rail right', 'min') - edge('mdf right', 'max')];
+  t.check('machine: each Y rail stands 20 mm outside the board', rails.every(g => Math.abs(g - 20) < 1e-9), {detail: `${rails}`});
   const side = list => Math.sign(named(list, 'carriage plate').at[1]);
   const beam = list => Math.sign(list.find(p => p.group === 'gantry' && /beam/i.test(p.name)).at[1]);
   t.check('machine: carriage and beam are on the same side of the bit, and change sides when flipped',

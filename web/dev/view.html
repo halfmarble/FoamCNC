@@ -21,7 +21,7 @@
 <body>
 <div id="bar">
   <label>sheet <select id="sheet"></select></label>
-  <label>stick-out <input id="stickout" type="number" value="20" step="0.5"></label>
+  <label>stick-out <input id="stickout" type="number" value="33" step="0.5"></label>
   <button id="play">play</button>
   <button id="restart">restart</button>
   <button id="finish">cut to end</button>
@@ -34,7 +34,7 @@
 <div id="info">loading</div>
 <div id="view"></div>
 <script type="module">
-import {setFixture} from '../fixture.js';
+import {setFixture, clampKind} from '../fixture.js';
 import {planSheet, passDepths} from '../cam.js';
 import {gcode} from '../gcode.js';
 import {sheetsFromNames} from '../dxf.js';
@@ -116,7 +116,7 @@ function frame(now) {
     }
     const parked = parkedAt(job.plan, job.stops, c.stopsReached);
     const key = JSON.stringify(parked);
-    if (key !== parkedKey) { parkedKey = key; view.setFixture(F, job.plan.T, job.plan.absent, parked); }
+    if (key !== parkedKey) { parkedKey = key; view.setFixture(F, job.plan.T, job.plan.absent, parked, clampKind(job.plan.st), job.plan.reach); }
     view.setPosition(c.position);
     view.updateStock();
     if (playing) cost = 0.9 * cost + 0.1 * (performance.now() - t0);

@@ -5,7 +5,7 @@
 import {readFileSync, readdirSync} from 'node:fs';
 import {join, dirname} from 'node:path';
 import {fileURLToPath} from 'node:url';
-import {setFixture} from '../fixture.js';
+import {setFixture, railPoint, clampHeights} from '../fixture.js';
 import {sheetsFromNames} from '../dxf.js';
 import {planSheet} from '../cam.js';
 import {gcode} from '../gcode.js';
@@ -16,6 +16,7 @@ import {Job} from '../job.js';
 import {Twin, memoryStore} from '../twin.js';
 import {ON_PATH} from '../viewmodel.js';
 import {DXF_DIR} from './paths.helper.mjs';
+import {PLAIN} from './plain.helper.mjs';
 
 const here = dirname(fileURLToPath(import.meta.url));
 const ENDED = ['done', 'error', 'aborted'];
@@ -72,7 +73,7 @@ export default async function (t) {
   const plans = {};
   const program = (letter, stickout) => {
     const k = letter + stickout;
-    if (!plans[k]) { const plan = planSheet(letter, {stickout}, [], src); plans[k] = {plan, lines: gcode(plan)}; }
+    if (!plans[k]) { const plan = planSheet(letter, {...PLAIN, stickout}, [], src); plans[k] = {plan, lines: gcode(plan)}; }
     return plans[k];
   };
 
@@ -96,7 +97,7 @@ export default async function (t) {
     const m = await make(opts);
     await m.g.command('$H', 60);
     await m.g.command('G53 G0 X-380 Y-360 Z-1'); await m.idle();
-    await m.g.command('G10 L20 P1 X0 Y0 Z40'); await m.wait(0.5);
+    await m.g.command('G10 L20 P1 X-25 Y-25 Z40'); await m.wait(0.5);
     return m;
   };
   // Streams a program with job.js; stops are held and confirmed. onTick runs after each pump.
@@ -358,6 +359,25 @@ export default async function (t) {
     late.detach();
   }
 
+  // ---- a run that starts where the last one ended, at Z0 in the zero seat ----
+  {
+    const m = await ready();
+    const P = program('J', 23), z = P.plan.st.travel_z;
+    m.tw.event('sheet', {letter: 'J', T: P.plan.T, st: P.plan.st});
+    m.f();
+    await runJob(m, P, {dry: 5});
+    const low = m.f().tip[2];
+    let early = 0, jump = 0, before = 0;
+    const job = await runJob(m, P, {onTick: () => {
+      const s = m.f();
+      if (s.program.line - before > 40) jump = s.program.line;
+      before = s.program.line;
+      if (m.sim.spindle === 0 && before < 30) early = Math.max(early, s.stock.h.filter(v => v < Math.fround(P.plan.T)).length);
+    }});
+    c('a second run from Z0 in the zero seat is followed from its start: nothing is cut on screen before the spindle turns, no jump ahead',
+      low < z - 10 && job.state === 'done' && early === 0 && jump === 0, `${low} ${job.state} early ${early} jump ${jump}`);
+  }
+
   // ---- row "Dry run" ----
   {
     const m = await ready();
@@ -369,7 +389,7 @@ export default async function (t) {
     const s = m.f();
     const cut = s.stock.h.filter(v => v < Math.fround(P.plan.T)).length;
     c('row dry run: the program is followed in the air (the lift subtracted) and nothing is cut',
-      job.state === 'done' && mid !== null && mid.cutting === false && mid.following && s.program.done && cut === 0,
+      job.state === 'done' && mid !== null && mid.cutting === false && mid.following && mid.drawn.at.length === 3 && mid.drawn.line <= mid.line && s.program.done && cut === 0,
       `${job.state} ${mid?.line} cut ${cut}`);
   }
 
@@ -385,7 +405,7 @@ export default async function (t) {
     for (let k = 0; k < 5; k++) m.g.realtime(RT_FEED_MINUS);
     await m.wait(0.5);
     const slow = await speed();
-    m.g.realtime(RT_HOLD); await m.wait(0.6);
+    m.g.realtime(RT_HOLD); await m.wait(1.5);
     const h1 = m.f(); await m.wait(1); const h2 = m.f();
     c('row pause, feed override: at 50 % the head moves about half as far per second; in a hold it stands, spindle on',
       full > 15 && Math.abs(slow / full - 0.5) < 0.1 && h1.mpos.join() === h2.mpos.join() && h2.spindle.on &&
@@ -478,6 +498,42 @@ export default async function (t) {
       !w.some(x => x.kind === 'collision' && !x.part.startsWith('front@111')), JSON.stringify(w));
     c('row cutting off the program: the bit in the stock with the spindle off is named (stock)',
       w.some(x => x.kind === 'spindleOff' && x.part === 'stock'), JSON.stringify(w));
+  }
+
+  // ---- shoes: the clamp's bolt head stands 24.10 mm high, not 17.75, so a collet nut at 23 mm over it is a hit ----
+  {
+    const [bx, by] = railPoint('front', 111, setFixture(fx).CLAMP_SET);
+    const nutHit = async shoes => {
+      const m = await ready();
+      m.tw.event('sheet', {letter: 'I', T: 6.35, st: {...PLAIN, shoes, stickout: 20}});
+      await m.g.command('$J=G90 G21 X111 Y30 Z10 F2000'); await m.idle();
+      await m.g.command('$J=G90 G21 Z3 F300'); await m.idle();       // the nut's bottom is then at 3 + stick-out 20 = 23 mm
+      await m.g.command(`$J=G90 G21 X${bx} Y${by} F1000`); await m.idle();
+      const w = m.f().warnings;
+      return {hit: w.some(x => x.kind === 'collision' && x.part === 'front@111 bolt' && /^collet nut/.test(x.text)),
+        state: m.f().shoes, text: JSON.stringify(w)};
+    };
+    const off = await nutHit(false), on = await nutHit(true);
+    c('shoes: a collet nut at 23 mm over a front clamp bolt is a hit with shoes and not without (bolt head 24.10 vs 17.75)',
+      on.hit && !off.hit && clampHeights(6.35, true)[1] > 23 && clampHeights(6.35)[1] < 23, `${off.text} | ${on.text}`);
+    c('shoes: the state carries the setting', on.state === true && off.state === false);
+  }
+
+  // ---- tipbolt: the 1/4 in sheet's fence bolt head stands 26.1 mm high, not 17.75: a collet nut at 18.5 mm is a hit --
+  {
+    const [bx, by] = railPoint('front', 111, setFixture(fx).CLAMP_SET);
+    const nutHit = async st => {
+      const m = await ready();
+      m.tw.event('sheet', {letter: 'I', T: 6.35, st: {...PLAIN, ...st, stickout: 20}});
+      await m.g.command('$J=G90 G21 X111 Y30 Z10 F2000'); await m.idle();
+      await m.g.command('$J=G90 G21 Z-1.5 F300'); await m.idle();
+      await m.g.command(`$J=G90 G21 X${bx} Y${by} F1000`); await m.idle();
+      return {hit: m.f().warnings.some(x => x.kind === 'collision' && x.part === 'front@111 bolt' && /^collet nut/.test(x.text)), state: m.f().shoes};
+    };
+    const off = await nutHit({}), on = await nutHit({tipbolt: true});
+    c('tipbolt: a collet nut at 18.5 mm over a front clamp bolt is a hit with tip-bolt clamps and not with the plain ones',
+      on.hit && !off.hit, JSON.stringify([off, on]));
+    c('tipbolt: the state names the kind the view draws', on.state === 'tipbolt' && off.state === false);
   }
 
   // ---- a link driven by hand: the twin's observers fed directly (sim.js cannot refuse $H) ----
@@ -637,7 +693,7 @@ export default async function (t) {
       const z = new Twin({fx, store: memoryStore()}).attach(handLink());
       const at = step => { z.event('zeroStep', {step}); return z.frame(0); };
       const s0 = at(0), s1 = at(1), s2 = at(2), s3 = at(0);
-      z.event('sheet', {letter: 'I', T: 12.7, absent: []}); z.event('zeroStep', {step: 1}); z.frame(0);
+      z.event('sheet', {letter: 'I', T: 12.7, absent: [], st: PLAIN}); z.event('zeroStep', {step: 1}); z.frame(0);
       const bar = () => z._obstacles().filter(o => o.name === 'front@15').map(o => o.box.join()).join(';');
       c('zero steps 1 and 2 swing no clamp: parked stays empty and the bar stays square (X 8..22, Y -15..11)',
         [s0, s1, s2, s3].every(x => JSON.stringify(x.parked) === '{}') && bar() === '8,-15,22,11' && !('zeroFinder' in s1),
@@ -732,7 +788,7 @@ export default async function (t) {
       await m.g.command('$X');
       await m.g.command('$H', 60);
       await m.g.command('G53 G0 X-380 Y-360 Z-1'); await m.idle();
-      await m.g.command('G10 L20 P1 X0 Y0 Z40'); await m.wait(0.5, tick);
+      await m.g.command('G10 L20 P1 X-25 Y-25 Z40'); await m.wait(0.5, tick);
       if (m.tw) { const P = program('I', 23); m.tw.event('sheet', {letter: 'I', T: P.plan.T, st: P.plan.st}); }
       await m.g.command('$J=G91 G21 X5 F1000'); await m.wait(1, tick);
       const job = await runJob(m, program('I', 23), {onTick: tick});

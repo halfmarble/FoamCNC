@@ -3,7 +3,7 @@
 // Pure ES module, no DOM (node, deno, page); view3d.js only turns this into three.js objects.
 // Frame: work coordinates, mm. X0 Y0 = the datum corner, Z0 = the spoilboard top.
 import {walk} from './walk.js';
-import {clampName, obstacles, railPoint} from './fixture.js';
+import {clampName, clampHeights, gripBolt, obstacles, railPoint, hardware, fixtureNow} from './fixture.js';
 
 export const ON_PATH = 0.05;     // follow(): a report this close to a move is on it
 export const OFF_PATH = 0.5;     // follow(): a report farther than this from every move ahead moves nothing
@@ -13,7 +13,7 @@ export const CAM_COL_R = 5.0;    // cam column radius, drawing only (not in fixt
 const same = (a, b) => a[0] === b[0] && a[1] === b[1] && a[2] === b[2];
 const lerp = (a, b, u) => [a[0] + (b[0] - a[0]) * u, a[1] + (b[1] - a[1]) * u, a[2] + (b[2] - a[2]) * u];
 
-/** The height the walk starts at: the program's highest Z word (its clearance height). */
+/** The height the walk starts at: the program's highest Z word (its travel height). */
 function topZ(lines) {
   let z = -Infinity;
   for (const {pos} of walk(lines, [0, 0, -Infinity])) if (pos[2] > z) z = pos[2];
@@ -21,24 +21,16 @@ function topZ(lines) {
 }
 
 /**
- * [{line, kind, msg, pocket, pos}] for each `(@STOP kind: msg)` line; pos is where the machine stands there. A stop
- * before the program's first X/Y move has no known X/Y (the machine is wherever it was left): it is marked over that
- * first move's target, the pocket it comes before.
+ * [{line, kind, msg, pocket, pos}] for each `(@STOP kind: msg)` line; pos is where the machine stands there; before the
+ * program's first X/Y move that is the zero corner, where every run starts.
  */
 export function stopPoints(lines) {
-  const out = [], early = [];
-  let placed = false;
-  for (const {i, line, pos} of walk(lines, [0, 0, topZ(lines)])) {
-    if (!placed && /^G[01]\b.*[XY]/.test(line)) {
-      placed = true;
-      for (const s of early) { s.pos[0] = pos[0]; s.pos[1] = pos[1]; }
-    }
+  const out = [], at = fixtureNow().ZF_AT;                 // a run starts at the zero corner
+  for (const {i, line, pos} of walk(lines, [at, at, topZ(lines)])) {
     const m = /^\(@STOP (\w+): (.*)\)$/.exec(line);
-    if (m) {
-      const n = /^pocket (\d+)/.exec(m[2]);
-      out.push({line: i, kind: m[1], msg: m[2], pocket: n ? Number(n[1]) : null, pos: [...pos]});
-      if (!placed) early.push(out[out.length - 1]);
-    }
+    if (!m) continue;
+    const n = /^pocket (\d+)/.exec(m[2]);
+    out.push({line: i, kind: m[1], msg: m[2], pocket: n ? Number(n[1]) : null, pos: [...pos]});
   }
   return out;
 }
@@ -68,16 +60,16 @@ export function parkedAt(plan, stops, reached) {
  * A position cannot say which hold the machine is in (two stops can stand on one point), so follow() never passes a
  * stop: the app calls holdAt(i) when its job is held at the i-th stop. The clamps drawn come from stopsReached.
  * `cutting` false moves the cursor and leaves the map alone (a dry run). `offset` [dx, dy] is added to every cut: where
- * the program really runs relative to the blank (a work zero set off the datum corner).
+ * the program really runs relative to the blank (a work zero set off the datum corner). `start`: the bit's work position as the
+ * program starts, where it is known: at Z0 in the zero seat after a run, so the way up from there is not taken for the way down.
  */
 export class ProgramCursor {
-  constructor(lines, map, {cutting = true, offset = [0, 0]} = {}) {
+  constructor(lines, map, {cutting = true, offset = [0, 0], start = [0, 0, topZ(lines)]} = {}) {
     this.map = map;
     this.cutting = cutting;
     this.offset = offset;
     this.lineCount = lines.length;
     this.steps = [];                                             // the lines that move or take time
-    const start = [0, 0, topZ(lines)];
     let prev = start;
     for (const {i, pos, t} of walk(lines, start)) {
       if (t > 0 || !same(pos, prev)) this.steps.push({line: i, a: prev, b: [...pos], t});
@@ -119,6 +111,21 @@ export class ProgramCursor {
     if (this.done) return [...this.steps[this.steps.length - 1].b];
     const m = this.steps[this.k];
     return lerp(m.a, m.b, this.u);
+  }
+
+  /** The cursor's place, to hand to between(). */
+  get mark() { return {k: this.k, u: this.u}; }
+
+  /** {line, at}: part v (0..1, by length) of the way from an earlier `mark` to where the cursor is now. */
+  between(mark, v) {
+    const legs = [];
+    for (let k = mark.k; k < this.steps.length && (k < this.k || (k === this.k && this.u > 0)); k++) {
+      const s = this.steps[k], a = lerp(s.a, s.b, k === mark.k ? mark.u : 0), b = k < this.k ? s.b : lerp(s.a, s.b, this.u);
+      legs.push({line: s.line, a, b, d: Math.hypot(b[0] - a[0], b[1] - a[1], b[2] - a[2])});
+    }
+    let left = legs.reduce((n, g) => n + g.d, 0) * v;
+    if (v < 1) for (const g of legs) { if (left < g.d) return {line: g.line, at: lerp(g.a, g.b, left / g.d)}; left -= g.d; }
+    return {line: this.line, at: this.position};
   }
 
   /** Cuts from where the cursor is to part v of step j (never backwards). */
@@ -176,7 +183,7 @@ export class ProgramCursor {
         const c = at(j);
         if (!c) continue;
         if (best && best.d <= ON_PATH) {                         // on a move: only a closer neighbour replaces it
-          if (c.d < best.d) { best = c; continue; }
+          if (c.d < best.d - 1e-9) { best = c; continue; }       // a move back along the same line is no closer
           break;
         }
         if (!best || c.d < best.d) best = c;
@@ -207,22 +214,24 @@ export class ProgramCursor {
  * The fixture for a sheet T thick as upright solids: {name, kind, z0, z1, ring: [[x, y]...]} or {..., circle:
  * [x, y, r]}. kind: fence, clamp, bolt, camColumn, camSweep, zero. Heights and footprints are fixture.js's.
  */
-export function fixtureSolids(F, T, absent = [], parked = {}) {
+export function fixtureSolids(F, T, absent = [], parked = {}, shoes = false, reach = {}) {
+  const on = hardware(T, shoes);
   const {PX, PY, RW, RH, ZF_LUG} = F;
   const box = (name, x0, y0, x1, y1) => ({name, kind: 'fence', z0: 0, z1: RH, ring: [[x0, y0], [x1, y0], [x1, y1], [x0, y1]]});
   const out = [box('rail front', -RW, -RW, PX + RW, 0), box('rail back', -RW, PY, PX + RW, PY + RW),
     box('rail left', -RW, 0, 0, PY), box('rail right', PX, 0, PX + RW, PY),
     // the zero seat's lug (a square ring is enough: its chamfers are 4 mm)
     box('zero seat lug', ZF_LUG[0], ZF_LUG[0], ZF_LUG[1], ZF_LUG[1])];
-  for (const ob of obstacles(T, absent, parked)) {
+  for (const ob of obstacles(T, absent, parked, shoes, reach)) {
     if (ob.kind === 'cam') continue;
     if (ob.name.endsWith(' bolt')) {
-      const [x, y] = railPoint(ob.rail, ob.s, F.CLAMP_SET);
+      const grip = ob.name.endsWith(' grip bolt') ? gripBolt(T, reach[clampName(ob.rail, ob.s)]) : null;
+      const [x, y] = railPoint(ob.rail, ob.s, grip ? -grip.reach : F.CLAMP_SET);
       const bar = out.find(s => s.name === clampName(ob.rail, ob.s));
       const r = Math.hypot(ob.shape[0][0] - x, ob.shape[0][1] - y);
-      out.push({name: ob.name, kind: 'bolt', z0: bar.z1, z1: ob.top, circle: [x, y, r]});
+      out.push({name: ob.name, kind: 'bolt', z0: grip ? grip.seat : on ? clampHeights(T, on)[0] : bar.z1, z1: ob.top, circle: [x, y, r]});
     } else {
-      out.push({name: ob.name, kind: 'clamp', z0: ob.top - F.BAR_T, z1: ob.top, ring: ob.shape,
+      out.push({name: ob.name, kind: 'clamp', z0: on === true ? T - F.SQUEEZE : ob.top - F.BAR_T, z1: ob.top, ring: ob.shape,
         parked: Boolean(parked[ob.name])});
     }
   }
@@ -287,25 +296,80 @@ export function fillStock(map, arrays, planned = null, rect = null) {
   return {offset: j0 * nx * 3, count: (j1 - j0 + 1) * nx * 3};
 }
 
-/** [{a, b, pass}] for each cutting (G1) move of the program; pass is the index into `depths`, restarting per pocket. */
-export function toolpath(lines, depths) {
+/**
+ * Where a twin state s puts what is in work coordinates, [x, y] from the rig's datum corner. zero: the controller's work 0,0;
+ * the travel box goes there, since it is the machine's travel less that zero. lines: the program's 0,0, at that zero once Z is
+ * set here, the zero is judged off the rig, or a program runs; before that the zero is an old or empty one, and the program is
+ * drawn on the foam. mark: whether the zero's axes are shown: not where an old zero would leave them far from the lines.
+ */
+export function workAt(s) {
+  const zero = s.datum ? [s.datum[0] - s.rigAt[0], s.datum[1] - s.rigAt[1]] : [0, 0];
+  const lines = s.zKnown || s.zeroOff || s.program ? zero : [0, 0];
+  const mark = s.datum !== null && (s.rigFromZero || s.zKnown) && Math.hypot(zero[0] - lines[0], zero[1] - lines[1]) < 2;
+  return {zero, lines, mark};
+}
+
+/** [{i, a, b, pass}] for each cutting (G1) move of the program: i its line, pass the index into `depths`, restarting per pocket.
+ *  Only what lies under `top`, the program raised by `lift`: over the foam routeLines() has the way. The way down to Z0 at the zero
+ *  corner, outside the blank (X < 0), cuts nothing and is left out. */
+export function toolpath(lines, depths, top = Infinity, lift = 0) {
   const out = [];
   let prev = [0, 0, topZ(lines)], pass = 0;
-  for (const {line, pos} of walk(lines, prev)) {
+  for (const {i, line, pos} of walk(lines, prev)) {
     const g = /^G([01])\b/.exec(line);
-    if (g && !same(pos, prev)) {
+    if (g && !same(pos, prev) && !(g[1] === '1' && pos[0] < 0)) {
       if (g[1] === '0') pass = 0;
       else {
         if (pos[0] === prev[0] && pos[1] === prev[1] && pos[2] < prev[2]) {
           const d = depths.findIndex(z => Math.abs(z - pos[2]) < 0.001);
           if (d > pass) pass = d;
         }
-        out.push({a: prev, b: [...pos], pass});
+        const up = ([x, y, z]) => [x, y, z + lift];
+        let a = up(prev), b = up(pos);
+        if (Math.min(a[2], b[2]) < top) {
+          const cross = lerp(a, b, (top - a[2]) / (b[2] - a[2]));
+          if (a[2] > top) a = cross; else if (b[2] > top) b = cross;
+          out.push({i, a, b, pass});
+        }
       }
     }
     prev = [...pos];
   }
   return out;
+}
+
+/** The way the bit's centre takes, [{i, a, b, travel, air}], the program raised by `lift`: i the program line, travel for a rapid,
+ *  air for a move over the foam's top `top` or outside the blank (X < 0). The cut lies on the foam, no lower than `top`, once
+ *  however many passes run it. Until the program names a place its moves are left out, unless `from` ([x, y]) names the first. */
+export function routeLines(lines, top, from = null, lift = 0) {
+  const out = [], seen = new Set();
+  let prev = [...(from ?? [0, 0]), topZ(lines)], known = from !== null;
+  for (const {i, line, pos} of walk(lines, prev)) {
+    const g = /^G([01])\b/.exec(line);
+    if (g && !same(pos, prev)) {
+      const outside = prev[0] < 0 && pos[0] < 0;
+      const at = ([x, y, z]) => [x, y, outside ? z + lift : Math.max(z + lift, top)];
+      const a = at(prev), b = at(pos), key = JSON.stringify([a, b]);
+      if (known && !same(a, b) && !seen.has(key)) {
+        seen.add(key);
+        out.push({i, a, b, travel: g[1] === '0', air: outside || Math.max(a[2], b[2]) > top});
+      }
+      known ||= pos[0] !== prev[0] || pos[1] !== prev[1];
+    }
+    prev = [...pos];
+  }
+  return out;
+}
+
+/** How much of `moves` (toolpath's or routeLines', in program order) the bit has run when it is at `at` on program line `line`:
+ *  {n, part}, the first n whole and the next one from its start to the bit, or null. */
+export function reached(moves, line, at) {
+  let n = 0;
+  while (n < moves.length && moves[n].i < line) n++;
+  const m = moves[n];
+  if (m?.i !== line) return {n, part: null};
+  const b = [at[0], at[1], Math.min(Math.max(at[2], Math.min(m.a[2], m.b[2])), Math.max(m.a[2], m.b[2]))];
+  return {n, part: same(m.a, b) ? null : {...m, b}};
 }
 
 /** The machine's travel (-$13x..0 in machine coordinates) as a box in work coordinates: work = machine - wco. */
@@ -325,13 +389,19 @@ export function turnBy(from, to) {
  */
 export function warnedParts(warnings, names) {
   const out = new Set();
-  const base = n => n.replace(/ (bolt|screw|lever)$/, '');
+  const base = n => n.replace(/ (grip bolt|bolt|screw|lever)$/, '');
   for (const w of warnings) {
     if (w.kind === 'zeroOff') continue;
     const part = w.part.startsWith('rail ') || w.part === 'zero seat lug' ? 'fence' : base(w.part);
     for (const n of names) if (base(n) === part) out.add(n);
   }
   return out;
+}
+
+/** Which of the drawn rig parts (`names`) belong to the clamp stations `clamps` (clampName): each clamp and its bolts. */
+export function litParts(clamps, names) {
+  const want = new Set(clamps);
+  return new Set(names.filter(n => want.has(n.replace(/( grip)? bolt$/, ''))));
 }
 
 /** The words beside the picture for a twin state (twin.js frame()), most urgent first. */

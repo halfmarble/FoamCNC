@@ -3,7 +3,7 @@
 // cam.js imports this file, so this one imports nothing from cam.js (no cycle): passDepths below is a private copy of
 // cam.passDepths, which gcode.test.mjs compares with it.
 import {interpolate} from './geom.js';
-import {parkWords, railPoint} from './fixture.js';
+import {parkWords, fixtureNow, loosePad} from './fixture.js';
 
 // `%.nf` formatting: the exact decimal expansion, ties (only exactly representable ones) to even.
 // JS toFixed rounds an exact tie up (0.0625 -> "0.063"); this gives "0.062".
@@ -56,7 +56,7 @@ export function headerLines({letter, layer, T, pocketCount, dxfName, st, depths}
     `(bit D${fmtG(st.bit_d)}, feed ${fmtG(st.feed)}, plunge ${fmtG(st.plunge)}, stepdown ${fmtG(st.stepdown)}, ` +
       `${depths.length} passes to Z${f3(depths[depths.length - 1])}, tabs ${fmtG(st.tab_w)} x ${fmtG(st.tab_h)})`,
     'G21 G90 G17 G94 G54',
-    `G0 Z${f3(st.safe_z)}`,
+    `G0 Z${f3(st.travel_z)}`,
   ];
 }
 
@@ -107,47 +107,120 @@ export function spindleOn(st, out) {
 }
 
 export function stop(kind, msg, st, out) {
-  out.push(`G0 Z${f3(st.safe_z)}`);
+  out.push(`G0 Z${f3(st.travel_z)}`);
   out.push('M5');
   out.push(`(@STOP ${kind}: ${msg})`);
   out.push('M0');
 }
 
+/** The stop messages of a pocket: how its clamps leave the cutter's way, and how they come back. */
+const parkMessage = (p, n, N, st, T) => st.tipbolt
+  ? `pocket ${n}/${N}: take out the fence bolt of clamp ${p.clamps.join(', ')}, lift the clamp off${loosePad(T) ? ' with the loose pad under it' : ''} and lay it clear of the machine`
+  : `pocket ${n}/${N}: loosen and swing clamp ` +
+    p.clamps.map(c => `${c} along its rail, ${parkWords(c.split('@')[0], p.park[c])}`).join('; ');
+const unparkMessage = (p, n, st, T, reach = {}) => st.tipbolt
+  ? `pocket ${n} done: put clamp ${p.clamps.join(', ')} back, tip ${p.clamps.map(c => reach[c] ?? fixtureNow().TIP_TOE).join(', ')} mm past the rail's inner face, a scale read at the fence bolt head's edge nearer the tip, ${loosePad(T) ? 'the loose pad under its grip bolt, ' : ''}heel on the board, tip pressed down while the fence bolt is started, fence bolt snug, then tighten the grip bolt`
+  : `pocket ${n} done: swing clamp ${p.clamps.join(', ')} back square to its rail and tighten`;
+
+/** The rapids to pocket k's start (after the last pocket: back to the zero seat), through plan.routes' points. */
+function travel(plan, k, out) {
+  for (const [x, y] of plan.routes[k]) out.push(`G0 X${f3(x)} Y${f3(y)}`);
+}
+
+/** Seconds from M5 at the end of the way back until the bit goes down into the zero seat's bore: a turning bit would cut it. */
+export const SPIN_DOWN = 5;
+
+/** Whether the bit goes into the zero seat's bore, and so down to Z0 at a program's start and end. */
+export const seatFits = st => st.bit_d < fixtureNow().ZF_HOLE;
+
+/** Straight down to Z0 over the zero seat, slowly, to show that the zero is right. The spindle is off and the head at the travel
+ *  height within 1 mm of the seat (job.js preflight), so it is centred first: the bore is hardly wider than the bit. A bit that
+ *  does not fit the bore stays up. */
+function toZero(st, out) {
+  const at = f3(fixtureNow().ZF_AT);
+  if (seatFits(st)) out.push(`G0 X${at} Y${at}`, `G1 Z0 F${f3(st.plunge)}`);
+}
+
+/** The start of every program: down to Z0, a second there to look at it, and up again. */
+function startLines(st, out) {
+  toZero(st, out);
+  if (seatFits(st)) out.push('G4 P1', `G0 Z${f3(st.travel_z)}`);
+}
+
+/** The end of every program: up, spindle off, back to the zero seat and down to Z0. `cut`: the spindle has turned. */
+function endLines(plan, out, cut) {
+  out.push(`G0 Z${f3(plan.st.travel_z)}`);
+  out.push('M5');
+  travel(plan, plan.pockets.length, out);
+  if (cut && seatFits(plan.st)) out.push(`G4 P${SPIN_DOWN}`);
+  toZero(plan.st, out);
+  out.push('(@END)');
+  out.push('M2');
+}
+
+/** The dry run's feed: dry_speed times the cut's, but no more than DRY_FEED_MAX, the $110/$111 rate of the machine this is
+ *  written for: a faster word would run no faster there, and the feed override would do nothing until it came under it. */
+export const DRY_FEED_MAX = 2000;
+export const dryFeed = st => Math.min(st.feed * st.dry_speed, Math.max(DRY_FEED_MAX, st.feed));
+
+/** The dry run of one sheet: gcode(plan)'s moves between the pockets and its clamp stops, but the spindle never turns
+ *  (no M3) and each pocket is one loop in the air at the travel height, at dryFeed. The nut
+ *  and the body ride higher than in the cut by travel_z + overcut. */
+export function dryGcode(plan) {
+  const {st, T} = plan;
+  const N = plan.pockets.length, z = st.travel_z, feed = dryFeed(st);
+  const out = [
+    `(DRY RUN of foam sheet ${plan.letter}, layer ${plan.layer}, ${fmtG(T)} mm, ${N} pockets, from ${plan.dxf})`,
+    `(spindle off, one loop per pocket at Z${f3(z)}, ${fmtG(+(z - T).toFixed(3))} mm over the foam, feed ${fmtG(feed)})`,
+    'G21 G90 G17 G94 G54',
+    'M5',
+    `G0 Z${f3(st.travel_z)}`,
+  ];
+  startLines(st, out);
+  plan.pockets.forEach((p, k) => {
+    const n = k + 1;
+    if (p.clamps.length) stop('park', parkMessage(p, n, N, st, T), st, out);
+    out.push(`(pocket ${n}/${N}, DXF polyline ${p.idx}, dry run)`);
+    travel(plan, k, out);
+    cutLoop(p.path, z, 0, null, {...st, feed}, out);
+    out.push(`G0 Z${f3(st.travel_z)}`);
+    if (p.clamps.length) stop('unpark', unparkMessage(p, n, st, T, plan.reach), st, out);
+  });
+  endLines(plan, out, false);
+  return out;
+}
+
 /** The program for one sheet, as an array of lines (planSheet's plan; plan.dxf is the file's name). Stops are
- *  `(@STOP kind: message)` then M0. Needs setFixture to have been called (the end park uses PX, PY). */
+ *  `(@STOP kind: message)` then M0. Needs setFixture to have been called (the stop messages use it). */
 export function gcode(plan) {
   const {st, T} = plan;
   const depths = passDepthsLocal(T, st);
   const tabTop = st.tab_h;
   const out = headerLines({letter: plan.letter, layer: plan.layer, T, pocketCount: plan.pockets.length,
     dxfName: plan.dxf, st, depths});
+  out.push('M5');
+  startLines(st, out);
   spindleOn(st, out);
   const N = plan.pockets.length;
   plan.pockets.forEach((p, k) => {
     const n = k + 1;
     if (p.clamps.length) {
-      const how = p.clamps.map(c => `${c} along its rail, ${parkWords(c.split('@')[0], p.park[c])}`).join('; ');
-      stop('park', `pocket ${n}/${N}: loosen and swing clamp ${how}`, st, out);
+      stop('park', parkMessage(p, n, N, st, T), st, out);
       spindleOn(st, out);
     }
     out.push(`(pocket ${n}/${N}, DXF polyline ${p.idx}, ${depths.length} passes)`);
-    const [x0, y0] = p.path[0];
-    out.push(`G0 X${f3(x0)} Y${f3(y0)}`);
+    travel(plan, k, out);
     out.push(`G0 Z${f3(T + 2.0)}`);
     for (const z of depths) {
       out.push(`G1 Z${f3(z)} F${f3(st.plunge)}`);
       cutLoop(p.path, z, tabTop, p.tabs, st, out);
     }
-    out.push(`G0 Z${f3(st.safe_z)}`);
+    out.push(`G0 Z${f3(st.travel_z)}`);
     if (p.clamps.length) {
-      stop('unpark', `pocket ${n} done: swing clamp ${p.clamps.join(', ')} back square to its rail and tighten`, st, out);
+      stop('unpark', unparkMessage(p, n, st, T, plan.reach), st, out);
       if (n < N) spindleOn(st, out);
     }
   });
-  out.push(`G0 Z${f3(st.safe_z)}`);
-  out.push('M5');
-  out.push(`G0 X${f3(railPoint('right', 0, 0)[0] / 2)} Y${f3(railPoint('back', 0, 0)[1])}`);   // PX / 2, PY
-  out.push('(@END)');
-  out.push('M2');
+  endLines(plan, out, true);
   return out;
 }

@@ -37,7 +37,9 @@ def fixture_constants(src=FIXTURE_SRC):
                     pass
     need = ['BLANK_X', 'BLANK_Y', 'PX', 'PY', 'RW', 'RH', 'CLAMP_SET', 'TOE', 'CLAMP_W', 'BAR_T', 'BACK', 'SQUEEZE',
             'NOSE_MIN', 'CAM_D', 'CAM_COL_H', 'CAM_PLATE_T', 'CAM_LEVER', 'CAMS', 'CLAMPS', 'ZF_AT',
-            'ZF_HOLE', 'ZF_FLOOR', 'ZF_TOP', 'ZF_LUG']
+            'ZF_HOLE', 'ZF_FLOOR', 'ZF_TOP', 'ZF_LUG', 'SHOE_PAD', 'SHOE_CLR', 'SHOE_WALL', 'SHOE_CAP', 'SHOE_TOP',
+            'TIP_LEN', 'TIP_TOE', 'TIP_BAR_Z', 'TIP_GRIP_AT', 'TIP_FENCE_BOLT', 'TIP_LEAN',
+            'TIP_GRIP_BOLTS', 'TIP_GRIP_SEAT', 'TIP_GRIP_TOP', 'TIP_PAST', 'BALL_PROUD']
     missing = [k for k in need if k not in env]
     if missing:
         raise RuntimeError(f'{src}: constants not found: {missing}')

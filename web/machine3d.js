@@ -1,7 +1,7 @@
 // The machine as three.js objects (page only): one group per machine.js group, built once; a pose only moves the
-// three moving groups. The page needs the import map of vendor/README.md.
+// three moving groups, and look() makes them see-through while they hide the board. The page needs the import map of vendor/README.md.
 import * as THREE from 'three';
-import {GROUPS, groupOffsets} from './machine.js';
+import {GROUPS, fade, groupOffsets, hidesBoard} from './machine.js';
 
 /** A flat label facing the front (-Y), or the back when `turned`. */
 function label(p) {
@@ -38,16 +38,38 @@ function mesh(p, material) {
 export class Machine3D {
   /** parts: machine.buildMachine(). Add `root` to the scene; for other settings, dispose() and make another. */
   constructor(parts) {
+    this.parts = parts;
+    this.tip = [0, 0, 0];
+    this.seen = '';                                              // the eye and tip look() last worked `hiding` out for
+    this.hiding = false;
+    this.shade = {opacity: 1, free: 0};
+    this.fading = new Set();                                     // the materials of what moves, the bit's aside
+    this.masks = [];
+    this.mask = new THREE.MeshBasicMaterial({colorWrite: false, transparent: true});
     this.root = new THREE.Group();
     this.groups = Object.fromEntries(GROUPS.map(name => [name, new THREE.Group()]));
     this.root.add(...Object.values(this.groups));
     const materials = new Map();
-    const material = colour => {
-      if (!materials.has(colour)) materials.set(colour, new THREE.MeshPhongMaterial({color: colour, specular: 0x333333}));
-      return materials.get(colour);
+    const material = fades => colour => {
+      const key = `${fades} ${colour}`;
+      if (!materials.has(key)) materials.set(key, new THREE.MeshPhongMaterial({color: colour, specular: 0x333333}));
+      if (fades) this.fading.add(materials.get(key));
+      return materials.get(key);
     };
     for (const p of parts) {
-      const m = mesh(p, material);
+      const fades = p.group !== 'base' && p.name !== 'bit';
+      const m = mesh(p, material(fades));
+      if (fades) {
+        // See-through, only the nearest surface may show, or a dozen parts one behind the other add up to solid: all
+        // their depths are drawn first, unseen, then the colours. Both come after the view's other see-through things
+        // (the paths), which would be missing behind them.
+        const mask = new THREE.Mesh(m.geometry, this.mask);
+        mask.renderOrder = 10;
+        mask.visible = false;
+        m.renderOrder = 11;
+        m.add(mask);
+        this.masks.push(mask);
+      }
       m.name = p.name;
       m.position.set(...p.at);
       this.groups[p.group].add(m);
@@ -56,8 +78,30 @@ export class Machine3D {
 
   /** [x, y, z] of the bit tip, in machine.js's frame. */
   setPose(tip) {
+    this.tip = [...tip];
     const at = groupOffsets(tip);
     for (const name of ['gantry', 'carriage', 'zslide']) this.groups[name].position.set(...at[name]);
+  }
+
+  /** Call it every frame, dt seconds after the last: what moves is see-through while it hides the board from the camera. */
+  look(camera, dt) {
+    this.root.updateWorldMatrix(true, false);
+    const eye = this.root.worldToLocal(camera.position.clone()).toArray();
+    const seen = [...eye, ...this.tip].join();
+    if (seen !== this.seen) {
+      this.seen = seen;
+      this.hiding = hidesBoard(this.parts, this.tip, eye);
+    }
+    const was = this.shade.opacity;
+    this.shade = fade(this.shade, this.hiding, dt);
+    const {opacity} = this.shade, clear = opacity < 1;
+    if (opacity === was) return;
+    for (const m of this.fading) {
+      if (m.transparent !== clear) m.needsUpdate = true;          // three draws solid and see-through with two shaders
+      m.transparent = clear;
+      m.opacity = opacity;
+    }
+    for (const m of this.masks) m.visible = clear;
   }
 
   dispose() {

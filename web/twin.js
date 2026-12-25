@@ -8,9 +8,9 @@
 // (grbl.clock.now()). The twin never writes to the link.
 //
 // Events (what session.js and job.js hold, in brackets):
-//   'sheet'          {letter, T, absent = [], st = {}}   a sheet was planned (planned.plan.letter, plan.T,
+//   'sheet'          {letter, T, absent = [], st = {}, reach = {}}   a sheet was planned (planned.plan.letter, plan.T,
 //                                                        settings.absent, plan.st). A new letter or T starts a new blank.
-//   'jobStart'       {lines, dryRun = 0, plan = null, stopsDone = 0}   the job started (planned.lines = gcode(plan),
+//   'jobStart'       {lines, dryRun = 0, outline = false, plan = null, stopsDone = 0}   the job started (planned.lines = gcode(plan),
 //                    with its (@STOP) comments; jobDryRun; planned.plan for the parked clamps). A twin attached
 //                    mid-job passes job.stopsDone: the stops before it are taken as held, in order.
 //   'jobStop'        {i}      the job is held at stop i (job.state 'at_stop', i = job.stopsDone)
@@ -34,7 +34,8 @@
 //   absent, parked      clamp names not fitted; {clamp name: +1 | -1} swung along their rails
 //   stock               the HeightMap (rig frame: X0 Y0 the datum corner, Z0 the spoilboard), or null before a sheet;
 //   stockDirty          its cell rectangle changed since the previous frame ({i0, i1, j0, j1}) or null
-//   program             {line, lineCount, done, stopsReached, cutting, following, offset} | null
+//   program             {line, lineCount, done, stopsReached, cutting, following, offset, drawn} | null; drawn: {line, at}, the
+//                       program line and place of the bit as drawn, one report behind `line`
 //   warnings            [{kind: 'collision' | 'spindleOff' | 'zeroOff', part, text}]: each names the part
 //   staleSince          the time of the last report when the link is lost or silent over staleAfter s, else null
 //   stopped             text once grbl.js detached the twin's observer, else null
@@ -51,7 +52,7 @@
 // the zero just set. The clamp collision test needs a sheet (its T sets the clamp heights); the rails need none.
 // A page must call frame() while it is hidden too (a timer, not only requestAnimationFrame): the queue is unbounded.
 import {DEFAULTS} from './cam.js';
-import {obstacles} from './fixture.js';
+import {obstacles, hardware, clampKind} from './fixture.js';
 import {segmentToShapeDistance} from './geom.js';
 import {ALARMS} from './grbl.js';
 import {HeightMap} from './heightmap.js';
@@ -126,6 +127,7 @@ export class Twin {
     /** @type {null | (() => void)} */
     this._detach = null;
     this.st = {...DEFAULTS};
+    this.reach = {};                     // how far each tip-bolt clamp is slid in (the plan's; fixture.js tipReach)
     this.letter = null;
     /** @type {number | null} */
     this.T = null;
@@ -294,6 +296,7 @@ export class Twin {
     if (this.job?.following && this.wco) {
       const w = m.map((v, k) => v - /** @type {number[]} */ (this.wco)[k]);
       w[2] -= this.job.dryRun;
+      this.job.mark = this.job.cursor.mark;
       this.job.cursor.follow(w);
     } else if (before) this._offProgram(before.m, m);
     this._check(before ? before.m : m, m, wasOn || this.spindleOn);
@@ -389,6 +392,7 @@ export class Twin {
       this.T = d.T;
       this.st = {...DEFAULTS, ...(d.st ?? {})};
       this.absent = [...(d.absent ?? [])];
+      this.reach = {...(d.reach ?? {})};
       this.parked = {};
       this._obs = null;
       if (fresh) this._newMap();
@@ -396,14 +400,15 @@ export class Twin {
       if (this.T !== null) this._newMap();
     } else if (name === 'jobStart') {
       const plan = d.plan ?? null;
-      if (!this.map && plan) this._event('sheet', {letter: plan.letter, T: plan.T, absent: plan.absent, st: plan.st});
+      if (!this.map && plan) this._event('sheet', {letter: plan.letter, T: plan.T, absent: plan.absent, st: plan.st, reach: plan.reach});
       if (!this.map) throw new Error('twin: jobStart before a sheet');
       const offset = this.wco ? [this.wco[0] - this.rigAt[0], this.wco[1] - this.rigAt[1]] : [0, 0];
       const dryRun = d.dryRun ?? 0;
-      const cursor = new ProgramCursor(d.lines, this.map, {cutting: !dryRun, offset});
       const done = d.stopsDone ?? 0;
+      const {last, wco} = this, from = !done && last && wco ? last.m.map((v, k) => v - wco[k] - (k === 2 ? dryRun : 0)) : undefined;
+      const cursor = new ProgramCursor(d.lines, this.map, {cutting: !dryRun && !d.outline, offset, start: from});
       for (let i = 0; i < done; i++) cursor.holdAt(i);
-      this.job = {cursor, dryRun, plan, following: true};
+      this.job = {cursor, dryRun, plan, following: true, mark: cursor.mark};
       this.parked = plan ? parkedAt(plan, cursor.stops, done) : {};
       this._obs = null;
     } else if (name === 'jobStop') {
@@ -472,7 +477,7 @@ export class Twin {
     // the zero seat's lug (a square ring is enough: its chamfers are 4 mm and the bit is judged by its axis)
     out.push({name: 'zero seat lug', ring: ring(ZF_LUG[0], ZF_LUG[0], ZF_LUG[1], ZF_LUG[1]), top: RH});
     if (this.T !== null) {
-      for (const ob of obstacles(this.T, this.absent, this.parked)) {
+      for (const ob of obstacles(this.T, this.absent, this.parked, clampKind(this.st), this.reach)) {
         out.push({name: ob.name, ring: ob.shape, top: ob.top});
       }
     }
@@ -528,7 +533,7 @@ export class Twin {
 
   // ---- output --------------------------------------------------------------------------------------------------
   _state(now) {
-    let m, confidence;
+    let m, confidence, part = 1;                                 // part: how far the head is drawn from the report before to the last
     if (this.homing && !this.homing.reported) {
       m = this._homePredicted(now);
       confidence = this.homing.known ? 'estimated' : 'unknown';
@@ -539,6 +544,7 @@ export class Twin {
       const a = this.prev ?? this.last, b = this.last, dt = b.t - a.t;
       const u = same(a.m, b.m) || !(dt > 0) ? 1 : Math.min(1, Math.max(0, (now - b.t) / dt));
       m = lerp(a.m, b.m, u);
+      part = u;
       confidence = this.unknown ? 'unknown' : this.snapEstimated ? 'estimated' : u < 1 ? 'between reports' : 'reported';
     }
     const lastT = this.reportT;
@@ -558,10 +564,10 @@ export class Twin {
       spindle: {on: this.spindleOn, speed: this.speed},
       rigAt: [...this.rigAt], rigFromZero: this.rigFromZero,
       datum: this.wco ? [this.wco[0], this.wco[1]] : null, zeroOff: this.zeroOff ? {...this.zeroOff} : null,
-      absent: [...this.absent], parked: {...this.parked},
+      absent: [...this.absent], parked: {...this.parked}, reach: {...this.reach}, shoes: hardware(this.T ?? 0, clampKind(this.st)),
       stock: this.map, stockDirty,
       program: c ? {line: c.line, lineCount: c.lineCount, done: c.done, stopsReached: c.stopsReached,
-        cutting: c.cutting, following: this.job.following, offset: [...c.offset]} : null,
+        cutting: c.cutting, following: this.job.following, offset: [...c.offset], drawn: c.between(this.job.mark, part)} : null,
       warnings, staleSince, stopped: this.stopped,
     };
   }

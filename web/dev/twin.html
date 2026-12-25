@@ -24,7 +24,7 @@
 <body>
 <div class="bar">
   <label>sheet <select id="sheet"></select></label>
-  <label>stick-out <input id="stickout" type="number" value="23" step="0.5"></label>
+  <label>stick-out <input id="stickout" type="number" value="33" step="0.5"></label>
   <button id="plan">choose</button>
   <button id="blank">new blank</button>
   |
@@ -64,7 +64,8 @@
 <div id="info">loading</div>
 <div id="view"></div>
 <script type="module">
-import {setFixture} from '../fixture.js';
+import {setFixture, obstacles, clampKind} from '../fixture.js';
+import {routeWide} from '../route.js';
 import {planSheet, passDepths, DEFAULTS} from '../cam.js';
 import {gcode, f3} from '../gcode.js';
 import {sheetsFromNames} from '../dxf.js';
@@ -73,7 +74,7 @@ import {connect, RT_FEED_MINUS} from '../grbl.js';
 import {Job, preflight} from '../job.js';
 import {SimGrbl} from '../sim.js';
 import {Twin} from '../twin.js';
-import {ZERO_LIFT} from '../session.js';
+import {TOP_Z} from '../session.js';
 import {View3D} from '../view3d.js';
 import {statusLines, stopPoints, toolpath} from '../viewmodel.js';
 
@@ -190,10 +191,11 @@ async function choose() {
   if (job) return say('a job is running');
   const letter = $('sheet').value;
   const dxf = await get(DXF_DIR + sheets[letter].name);
-  const plan = planSheet(letter, {stickout: Number($('stickout').value)}, [], {sheets, dxf: () => dxf});
+  const off = link.wco, room = off?.some(v => Math.abs(v) >= 1e-9) ? TOP_Z - off[2] - Number($('dry').value) : Infinity;
+  const plan = planSheet(letter, {stickout: Number($('stickout').value)}, [], {sheets, dxf: () => dxf}, room);
   const lines = gcode(plan);
   planned = {plan, lines, ghost: previewProgram(lines, {T: plan.T, sx: fx.BLANK_X, sy: fx.BLANK_Y, bitD: plan.st.bit_d}).h};
-  twin.event('sheet', {letter, T: plan.T, absent: plan.absent, st: plan.st});
+  twin.event('sheet', {letter, T: plan.T, absent: plan.absent, st: plan.st, reach: plan.reach});
   view.setSpindle(plan.st);
   view.setMachine({...travelOpts, settings: plan.st});
   view.showMachine($('machine').checked);
@@ -215,10 +217,15 @@ for (const b of document.querySelectorAll('[data-jog]')) {
   };
 }
 act('toFinder', async () => {
+  if (!planned) return say('choose a sheet first');
   twin.event('zeroStep', {step: 1});
   const at = twin.rigAt;
-  await command('G53 G0 Z-5');
-  await command(`G53 G0 X${f3(at[0] + fx.ZF_AT)} Y${f3(at[1] + fx.ZF_AT)}`);
+  await command(`G53 G0 Z${TOP_Z}`);
+  await settle();
+  const {T, st, reach} = planned.plan, shapes = obstacles(T, [], {}, clampKind(st), reach).map(ob => ob.shape);
+  const way = routeWide([link.mpos[0] - at[0], link.mpos[1] - at[1]], [fx.ZF_AT, fx.ZF_AT], shapes, st.bit_d / 2, st.clear);
+  if (!way) return say('no way around the clamps from here: home first');
+  for (const [x, y] of way) await command(`G53 G0 X${f3(at[0] + x)} Y${f3(at[1] + y)}`);
   await settle();
 });
 act('zeroXY', async () => {
@@ -232,14 +239,14 @@ act('toBoard', async () => {
 act('zeroZ', async () => {
   if (await command('G10 L20 P1 Z0') !== 'ok') return;
   await link.waitStopped(2);
-  await command(`G90 G54 G0 Z${ZERO_LIFT}`);
+  await command(`G53 G0 Z${TOP_Z}`);
   twin.event('zeroStep', {step: 0});
 });
 act('rigMoved', () => twin.event('rigMoved'));
 act('spindle', () => command(twin.spindleOn ? 'M5' : 'M3 S10000'));
 act('run', async () => {
   if (job) return say('a job is running');
-  if (!planned) return say('choose a sheet first');
+  await choose();                          // again: the zero, and so the travel height, may have changed since
   const {plan, lines} = planned, dry = Number($('dry').value);
   const problems = await preflight(link, plan, lines, dry);
   if (problems.length) return say(`cannot run: ${problems.join('; ')}`);
@@ -259,7 +266,7 @@ act('stop', async () => {
   twin.event('clampConfirmed', {i});
   say(`stop ${i + 1} confirmed`);
 });
-act('pause', () => { job?.toggleHold(link); say(job ? `job ${job.state}` : 'no job'); });
+act('pause', async () => { if (job?.state === 'holding') await job.resume(link); else job?.hold(link); say(job ? `job ${job.state}` : 'no job'); });
 act('slower', () => { link.realtime(RT_FEED_MINUS); say('feed override down 10%'); });
 act('abort', async () => { await job?.abort(link); }, true);
 act('lift', () => command('G90 G53 G0 Z-1'));

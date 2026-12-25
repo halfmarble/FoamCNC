@@ -1,9 +1,9 @@
 // The link to a GRBL controller: character-counting send, status parse, command, waits, connect, g54. Pure ES module, no DOM.
 //
-// The transport is {write(bytes), onData, onClose?} (sim.js's SimGrbl, or webserial.js's WebSerialTransport):
+// The transport is {write(bytes), onData, onClose?, onReadError?} (sim.js's SimGrbl, or webserial.js's WebSerialTransport):
 // write takes a Uint8Array; incoming bytes come through `onData(Uint8Array)`; `onClose(reason)` says the link is
-// gone. A transport that buffered bytes before this link took it over (the simulator's power-up banner) offers
-// `readNowait()`, drained once at construction.
+// gone, `onReadError(why)` that bytes were lost on a link that still works. A transport that buffered bytes before
+// this link took it over (the simulator's power-up banner) offers `readNowait()`, drained once at construction.
 // Every wait takes its time from the injected clock {now() -> seconds, sleep(seconds) -> Promise}: the simulator's
 // own `clock` in tests (sleeping advances the machine), `realClock` on the page.
 //
@@ -36,6 +36,11 @@ export const realClock = {
   sleep: s => new Promise(r => setTimeout(r, s * 1000)),
 };
 
+const RESET_WAIT = 3.0;                    // seconds a reset has for its banner
+const SILENT_S = 3.0;                      // seconds the oldest `?` goes unanswered before the controller counts as silent,
+const SILENT_ASKS = 5;                     // and how many do: after a stall of the page the answer to one sent before it may still wait in the
+                                           // browser. poll() sends one every 0.2 s at most, so a page that is back has at least 0.6 s to hear it
+
 const enc = new TextEncoder();
 const dec = new TextDecoder();
 
@@ -58,15 +63,22 @@ export class Grbl {
     this.errors = [];                     // [line, code] answered with error:N
     this.alarm = null;
     this.alarms = 0;                      // ALARM lines seen
+    this.critical = null;                 // 1 or 2 from that ALARM to the banner: GRBL hears only the reset and sends no status (`state` is old)
     this.homed = false;                   // $H answered ok in this session (a run needs it)
     this.plannerBlocks = null;            // from $I's [OPT:...]: Bf reports this many free when nothing is queued
     this.statusSeq = 0;                   // status reports parsed
     this.statusT = 0;                     // when the last one came (seconds, the clock's)
     this.lost = null;                     // why the link is gone, once it is
+    this.readError = null;                // why, from a read error the port survived to the banner of a reset sent since: an answer may be lost, so `pending` is not to be trusted
+    this.resetAt = null;                  // when the last reset since that error was sent (the clock's); null: none yet
     this.resetSeen = 0;
+    this.stops = 0;                       // resets sent and dropWaiting() calls: with resetSeen, what a waiting command() goes by
     this.lastStatusReq = -Infinity;
+    this.asks = 0;                        // `?` sent by poll() since the last status report,
+    this.askedT = 0;                      // and when the first of them went out (the clock's)
     this.observers = [];
     transport.onData = d => this._feed(d);
+    transport.onReadError = why => this._readError(String(why ?? 'read error'));
     transport.onClose = why => this._lose(String(why ?? 'closed'));
     if (typeof transport.readNowait === 'function') this._feed(transport.readNowait());
   }
@@ -107,7 +119,13 @@ export class Grbl {
     return entry;
   }
 
-  realtime(b) { this._write(b instanceof Uint8Array ? b : Uint8Array.of(b)); }
+  realtime(b) {
+    if (b === RT_RESET) { this.resetAt = this.clock.now(); this.stops++; }
+    this._write(b instanceof Uint8Array ? b : Uint8Array.of(b));
+  }
+
+  /** A stop was asked for: a command() still waiting for the buffer is not sent. */
+  dropWaiting() { this.stops++; }
 
   _write(data) {
     if (this.lost) return;
@@ -120,13 +138,26 @@ export class Grbl {
     this._notify('lost', why);
   }
 
+  /** Bytes were lost on a link that still works. The feed hold goes at once (a hidden page's ticks stall); the reset is sent
+   *  by whoever drives the machine: the job, the session or connect(). */
+  _readError(why) {
+    this.buf = '';                        // half a line: the rest of it may be what was lost
+    // held already; but once a reset has gone unanswered, a new error is a new stop
+    if (this.lost || (this.readError && !(this.resetAt !== null && this.clock.now() - this.resetAt > RESET_WAIT))) return;
+    this.readError = why; this.resetAt = null;
+    this.log(`! ${why}`);
+    this.realtime(RT_HOLD);
+  }
+
   /** Send one line once the buffer is empty and wait for its answer. Resolves to ['ok' | 'error:N' | 'ALARM:N' |
-   *  'timeout', the info lines seen meanwhile]. */
+   *  'timeout', the info lines seen meanwhile], or to ['not sent (stopped)', []] when a stop was asked for, a reset was sent or a
+   *  banner came while it waited for the buffer: a reset empties `pending`, and nothing may follow a stop. */
   async command(line, timeout = 10.0) {
-    const t0 = this.clock.now();
+    const t0 = this.clock.now(), stops = this.stops, banners = this.resetSeen;
     while (this.pending.length && this.clock.now() - t0 < timeout && !this.lost) {
       this.poll(); await this.clock.sleep(0.01);
     }
+    if (this.stops !== stops || this.resetSeen !== banners) return ['not sent (stopped)', []];
     const mark = this.info.length, nOk = this.acked, nErr = this.errors.length, nAl = this.alarms;
     const mine = this.send(line, 'cmd');
     while (this.clock.now() - t0 < timeout) {
@@ -144,7 +175,9 @@ export class Grbl {
   poll() {
     if (this.lost) return;
     const now = this.clock.now();
-    if (now - this.lastStatusReq >= 0.2) { this.realtime(RT_STATUS); this.lastStatusReq = now; }
+    if (now - this.lastStatusReq < 0.2) return;
+    if (!this.asks++) this.askedT = now;
+    this.realtime(RT_STATUS); this.lastStatusReq = now;
   }
 
   _feed(d) {
@@ -168,7 +201,10 @@ export class Grbl {
         const done = this.pending.shift();
         answered = done.line;
         // the ONLY place homed is set; not by the ok that follows a failed or reset $H's ALARM
-        if (done.line === '$H' && done.alarm === null) this.homed = true;
+        if (done.line === '$H' && done.alarm === null) {
+          this.homed = true;
+          if (this.resetAt !== null) this.readError = null;       // the reset's banner was lost, but it worked: $H was heard and answered
+        }
       }
       this.acked++;
     } else if (line.startsWith('error:')) {
@@ -177,11 +213,14 @@ export class Grbl {
       this.errors.push([ln, parseInt(line.slice(6), 10) || 0]);
     } else if (line.startsWith('ALARM:')) {
       this.alarm = parseInt(line.slice(6), 10) || 0; this.alarms++;
+      if (this.alarm === 1 || this.alarm === 2) this.critical = this.alarm;
       if (this.pending.length && this.pending[0].alarm === null) this.pending[0].alarm = this.alarm;   // ALARM before its ok
       this.homed = false;                 // an alarm may have lost the position: $H again before a run
     } else if (line.startsWith('Grbl ')) {
       // a reset or a power-up: the position may be lost (and a power-up always loses it), so $H again
       this.pending = []; this.resetSeen++; this.homed = false;
+      if (this.resetAt !== null) this.readError = null;     // not by the banner of a reset sent before the error: the hold came after it
+      if (this.critical) { this.critical = null; this.state = 'Alarm'; }     // GRBL keeps the Alarm through the reset; no report has said so yet
     } else if (line.startsWith('[OPT:')) {
       const parts = line.slice(5, -1).split(',');
       if (parts.length >= 3 && /^\d+$/.test(parts[2])) this.rxSize = parseInt(parts[2], 10) - 1;
@@ -198,10 +237,15 @@ export class Grbl {
   /** Seconds since the last status report (the controller answers '?' within milliseconds). */
   stale() { return this.statusT ? this.clock.now() - this.statusT : 0.0; }
 
+  /** Whether the controller has stopped answering. Not by stale(): a page that stalled asked nothing meanwhile, so its last report is
+   *  old on a controller that is well. */
+  silent() { return this.asks >= SILENT_ASKS && this.clock.now() - this.askedT > SILENT_S; }
+
   _status(s) {
     const parts = s.split('|');
     this.state = parts[0];
     this.statusSeq++;
+    this.asks = 0;
     this.statusT = this.clock.now();
     this.report = {};                      // this report's fields alone: `status` keeps what a report leaves out
     for (const p of parts.slice(1)) {
@@ -237,10 +281,23 @@ export class Grbl {
         const empty = free === null || this.plannerBlocks === null || free >= this.plannerBlocks;
         if (st.startsWith('Hold:0') || ((st.startsWith('Idle') || st.startsWith('Alarm')) && empty)) return true;
       }
-      if (this.lost) return false;
+      if (this.lost || this.critical) return false;     // no report comes after a critical alarm
       await this.clock.sleep(0.01);
     }
     return false;
+  }
+
+  /** Send the reset and wait for the banner; resolves to whether it came. For half a second after ALARM:1 or 2 GRBL drops a
+   *  reset (report.c waits 500 ms, protocol.c then clears it), so after one of these it is sent again until the banner comes. */
+  async reset(timeout = RESET_WAIT) {
+    const n = this.resetSeen, t0 = this.clock.now();    // n read BEFORE the reset: a transport may answer inside write()
+    let sent = t0;
+    this.realtime(RT_RESET);
+    while (this.resetSeen === n && this.clock.now() - t0 < timeout && !this.lost) {
+      if (this.critical && this.clock.now() - sent > 0.6) { sent = this.clock.now(); this.realtime(RT_RESET); }
+      this.poll(); await this.clock.sleep(0.02);
+    }
+    return this.resetSeen !== n;
   }
 
   async waitState(pred, timeout) {
@@ -272,9 +329,19 @@ export async function connect(transport, clock, log) {
     t0 = clock.now();
     while (g.statusSeq < seq + 2 && clock.now() - t0 < 2.0 && !g.lost) { g.poll(); await clock.sleep(0.02); }
   }
-  const [res] = await g.command('$I');
+  let res;
+  for (let i = 0; i < 2; i++) {                        // once more after a read error: it may have taken an answer or a setting
+    if (g.readError) await g.reset();                  // the feed hold it was given would leave $I unanswered
+    [res] = await g.command('$I');
+    if (res === 'ok') await g.command('$$');
+    if (!g.readError) break;
+  }
+  if (g.readError || res !== 'ok') transport.onReadError = null;      // refused below: no one is left to follow a feed hold with a reset
+  if (g.readError) {
+    g.realtime(RT_RESET);                              // never left held: the next connect would get no answer
+    throw new Error(`USB ${g.readError}, twice while connecting: check the cable, then connect again`);
+  }
   if (res !== 'ok') throw new Error(`$I answered ${res}: is this the CNC, and is nothing else driving it?`);
-  await g.command('$$');
   await g.waitState(s => s !== '?', 2.0);
   return g;
 }

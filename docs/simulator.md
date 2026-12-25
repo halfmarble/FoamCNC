@@ -24,7 +24,7 @@ compared with a physical controller. The places where its behaviour is reasoned 
   `$130`/`$131`/`$132` = 400/380/55 mm. Machine coordinates run from `-travel` to 0 on each axis.
 - **Soft limits.** A move whose target is outside the travel raises `ALARM:2`.
 - **Time.** Virtual: it passes only when `advance(seconds)` is called. The page calls it from a timer, scaled by the
-  sim speed. Acceleration is not modelled; a move runs at its feed (a rapid at the axes' maximum rates).
+  sim speed. Acceleration is modelled in a feed hold only (realistic mode, below); a move runs at its feed (a rapid at the axes' maximum rates).
 
 ## Homing
 
@@ -43,8 +43,9 @@ homed position) is printed before the `ok`. A `$H` that fails or is reset part-w
 ## Alarms
 
 - `ALARM:1` (hard limit) and `ALARM:2` (soft limit) are critical: the simulator prints `[MSG:Reset to continue]` and
-  then ignores every byte except the reset `0x18`.
-- `ALARM:3`: a reset while the head was moving. A reset in Hold or at an `M0` raises none and keeps the position.
+  then ignores every byte except the reset `0x18`, and for the first half second that one too, as the public GRBL
+  source does. The app sends the reset again until the banner comes.
+- `ALARM:3`: a reset while the head was moving. A reset in `Hold:0` or at an `M0` raises none and keeps the position.
 - `ALARM:6`: a reset during homing, printed before the banner.
 - `ALARM:8` and `ALARM:9`: homing failures (`failHoming(code)` makes the next `$H` end with one). Unlike the critical
   alarms, `$X` and `$H` are heard afterwards.
@@ -58,18 +59,22 @@ homed position) is printed before the `ok`. A `$H` that fails or is reset part-w
 `new SimGrbl({realistic: true})`; the page always uses it. It differs from the default in:
 
 - **Motion rates.** No axis exceeds its `$110`-`$112` rate; a rapid runs at the fastest rate the axes allow.
+- **A feed hold** in a run slows the head down along its path at `$120`-`$122` (10 mm/s2, GRBL's default) and reports `Hold:1` until
+  it stands, then `Hold:0`. Until then `~` is dropped and a reset raises `ALARM:3`. In the default mode the head stands at once.
 - **Homing** as above, with `$24` = 25, `$25` = 1000 and `$27` = 1 added to the settings.
 - **WCO** is sent only in the first report after it changes, the first after a reset and every 10th report, as
   GRBL 1.1h does. An `Ov:` that falls due in a report with WCO waits for the next.
 - **The spindle** is reported as `A:C` (spindle on, clockwise); the default mode reports `A:S`.
 
-Not modelled in either mode: acceleration and the `$26` switch debounce delay.
+Not modelled in either mode: acceleration outside a feed hold (a jog stops at once), and the `$26` switch debounce delay.
+Once the head stands in a hold that began in a move, the simulator still reads and answers lines while its planner has room;
+GRBL reads none until `~`.
 
 ## Sim speed
 
-The header's "sim speed" list (1x, 5x, 10x, 20x, 50x; shown only on the simulator) multiplies the rate at which
-virtual time advances against wall-clock time. The link's own timers do not speed up: waits, the 3 s stale-status
-watchdog and the 30 s hidden-tab spindle stop (see [safety.md](safety.md)) take real time.
+The header's "sim speed" list (1x, 5x, 10x, 20x, 50x; 5x at the start; shown only on the simulator) multiplies the rate at which
+virtual time advances against wall-clock time. The link's own timers do not speed up: waits, the 3 s watchdog for
+a silent controller and the 30 s hidden-tab spindle stop (see [safety.md](safety.md)) take real time.
 
 ## Behaviour that is reasoned, not checked on a controller
 
@@ -78,6 +83,7 @@ watchdog and the 30 s hidden-tab spindle stop (see [safety.md](safety.md)) take 
 - `!` is honoured in Idle, Run and Jog and ignored in Alarm, Home and Sleep; in Idle it enters `Hold:0`, and lines
   sent meanwhile wait unparsed until `~`.
 - `?` is not answered while homing, and the `ok` an aborted `$H` gets.
+- The slowing down of a feed hold, and the `~` dropped until it is over.
 - The `0x9E` override in Hold, and the exact schedule of `Ov:` and `WCO:` fields.
 
 ## Hooks used by the tests

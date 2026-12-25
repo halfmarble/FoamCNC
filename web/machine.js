@@ -62,13 +62,13 @@ export function buildMachine({travel = TRAVEL, settings = {}, homeFrontLeft = HO
   };
 
   // ---- base: spoilboard, frame, front plates, controller board ----
-  const BX0 = -TX - 20, BX1 = 20, BY0 = -TY - 30, BY1 = 30, midX = -TX / 2;
+  const BX0 = -TX - 38, BX1 = 38, BY0 = -TY - 30, BY1 = 30, midX = -TX / 2;
   const REAR = BEAM_Y + 60;              // the rails' back end: the gantry's rear wheels reach BEAM_Y + 54
   box('mdf left', BX0, BY0, -17.5, midX - 0.6, BY1, 0, MDF, 'travel');
   box('mdf right', midX + 0.6, BY0, -17.5, BX1, BY1, 0, MDF, 'travel');
   for (let i = 0; i < 8; i++) {
     for (let j = 0; j < 7; j++) {
-      const x = BX0 + 28 + i * 55, y = BY0 + 40 + j * 60;
+      const x = BX0 + 46 + i * 55, y = BY0 + 40 + j * 60;
       const underRig = x > BX0 + 22 && x < BX1 - 22 && y > BY0 + 98 && y < BY1 - 98;
       if (!underRig && x < BX1 && y < BY1) cyl(`hole ${i},${j}`, 'Z', [x, y, -0.1], 7, 0.3, HOLE);
     }
@@ -107,7 +107,7 @@ export function buildMachine({travel = TRAVEL, settings = {}, homeFrontLeft = HO
     // two V-wheels on the rail, one under it
     for (const [i, [y, z]] of [[GY, 14.5], [GY + 42, 14.5], [GY + 21, -49.5]].entries()) {
       cyl(`V-wheel ${side} ${i}`, 'X', [left ? x + 16 : x - 10, y, z], 24, 11, PLATE);
-      cyl(`V-wheel axle ${side} ${i}`, 'X', [left ? x + 9 : x - 3, y, z], 7, 30, STEEL);
+      cyl(`V-wheel axle ${side} ${i}`, 'X', [left ? x + 21 : x - 15, y, z], 7, 54, STEEL);
     }
     const mx = left ? x - 40 : x + 6;
     box(`Y motor ${side}`, mx, GY + 14, 38, mx + 40, GY + 56, 80, BLACK);
@@ -175,6 +175,50 @@ export function groupOffsets([x, y, z]) {
 }
 
 /**
+ * Whether what moves, the bit aside, stands between the eye and the spoilboard's top: the shadow a moving part's bounding box
+ * throws on that plane, with the eye as the lamp, meets the board. eye and tip in the header's frame.
+ * @param {Part[]} parts buildMachine()'s
+ * @param {number[]} tip
+ * @param {number[]} eye
+ */
+export function hidesBoard(parts, tip, eye) {
+  const mdf = parts.filter(p => p.name.startsWith('mdf ')), at = groupOffsets(tip);
+  const low = k => Math.min(...mdf.map(p => p.at[k] - p.size[k] / 2)), high = k => Math.max(...mdf.map(p => p.at[k] + p.size[k] / 2));
+  const z = high(2), board = [[low(0), low(1)], [high(0), high(1)], [low(0), high(1)], [high(0), low(1)]];
+  return parts.some(p => {
+    if (p.group === 'base' || p.name === 'bit') return false;
+    const min = p.at.map((v, k) => v + at[p.group][k] - p.size[k] / 2), max = p.at.map((v, k) => v + at[p.group][k] + p.size[k] / 2);
+    // only what is over the board's top and under the eye is on a line between them
+    const z0 = Math.max(min[2], z), z1 = Math.min(max[2], eye[2] - 0.01);
+    if (z0 > z1) return false;
+    const shadow = (x, y, h) => [eye[0] + (x - eye[0]) * (eye[2] - z) / (eye[2] - h), eye[1] + (y - eye[1]) * (eye[2] - z) / (eye[2] - h)];
+    const corners = [[min[0], min[1]], [max[0], min[1]], [max[0], max[1]], [min[0], max[1]]];
+    const foot = corners.map(([x, y]) => shadow(x, y, z0)), head = corners.map(([x, y]) => shadow(x, y, z1)), all = [...foot, ...head];
+    // two convex shapes are apart when some edge's normal parts them; the shadow's edges run along X, along Y, or from foot to head
+    const normals = [[1, 0], [0, 1], ...foot.map(([x, y], k) => [y - head[k][1], head[k][0] - x])];
+    return normals.every(([nx, ny]) => {
+      const a = all.map(([x, y]) => x * nx + y * ny), b = board.map(([x, y]) => x * nx + y * ny);
+      return Math.max(...a) >= Math.min(...b) && Math.max(...b) >= Math.min(...a);
+    });
+  });
+}
+
+export const SEE_THROUGH = 0.3;          // the opacity of what hides the board
+const FADE_S = 0.25, HOLD_S = 1;         // seconds to fade, and to stay see-through once the board is free: a part at its edge would blink
+
+/**
+ * The opacity of what moves, dt seconds on, and for how long the board has been free.
+ * @param {{opacity: number, free: number}} was
+ * @param {boolean} hiding
+ * @param {number} dt
+ */
+export function fade({opacity, free}, hiding, dt) {
+  const now = hiding ? 0 : free + dt, step = dt / FADE_S * (1 - SEE_THROUGH);
+  if (hiding) return {opacity: Math.max(SEE_THROUGH, opacity - step), free: now};
+  return {opacity: now < HOLD_S ? opacity : Math.min(1, opacity + step), free: now};
+}
+
+/**
  * Camera presets: {photo, top}, each {position, target, fov (vertical, degrees), aspect (the one fov was taken at)}.
  * photo is the front three-quarter view; top looks straight down.
  */
@@ -182,7 +226,7 @@ export function cameraViews(travel = TRAVEL, homeFrontLeft = HOME_FRONT_LEFT) {
   const mid = [-travel[0] / 2, -travel[1] / 2, 0], turn = homeFrontLeft ? 1 : -1;
   const at = ([x, y, z]) => [mid[0] + turn * x, mid[1] + turn * y, z];
   return {
-    photo: {position: at([-358, -1102, 560]), target: at([0, -7, 35]), fov: 22.8, aspect: 1.44},
+    photo: {position: at([-358, -1102, 560]), target: at([0, -7, 35]), fov: 24.5, aspect: 1.44},
     // 1 mm toward the front: a camera exactly overhead has no defined "up"
     top: {position: at([0, -1, 1600]), target: at([0, 0, 0]), fov: 30, aspect: 1.2},
   };

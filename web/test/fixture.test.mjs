@@ -10,8 +10,11 @@ export default async function (t) {
   const sha = createHash('sha256').update(readFileSync(join(cnc, 'build_cnc_foam_fixture.py'))).digest('hex');
   t.check('fixture.json builder_sha256 matches the builder bytes', fx.builder_sha256 === sha,
     {detail: `${fx.builder_sha256} vs ${sha}`});
-  t.check('fixture.json has the 24 constants plus the hash (ZF_HOLE, ZF_FLOOR, ZF_TOP, ZF_LUG among them)', Object.keys(fx).length === 25 &&
-    ['ZF_HOLE', 'ZF_FLOOR', 'ZF_TOP', 'ZF_LUG'].every(k => k in fx) && fx.CLAMPS.length === 10 &&
+  t.check('fixture.json has the 40 constants plus the hash (ZF_HOLE, ZF_FLOOR, ZF_TOP, ZF_LUG, the five SHOE_, the ten TIP_ and BALL_PROUD among them)',
+    Object.keys(fx).length === 41 &&
+    ['ZF_HOLE', 'ZF_FLOOR', 'ZF_TOP', 'ZF_LUG', 'SHOE_PAD', 'SHOE_CLR', 'SHOE_WALL', 'SHOE_CAP', 'SHOE_TOP',
+      'TIP_LEN', 'TIP_TOE', 'TIP_BAR_Z', 'TIP_GRIP_AT', 'TIP_FENCE_BOLT', 'TIP_LEAN', 'TIP_GRIP_BOLTS', 'TIP_GRIP_SEAT', 'TIP_GRIP_TOP', 'TIP_PAST', 'BALL_PROUD'].every(k => k in fx) &&
+    Math.abs(fx.SHOE_PAD - 6.35) < 1e-9 && fx.CLAMPS.length === 10 &&
     fx.CAMS.length === 3);
 
   const sheets = JSON.parse(readFileSync(join(web, 'sheets.json'), 'utf8'));
